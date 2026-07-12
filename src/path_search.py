@@ -1,0 +1,70 @@
+"""
+path_search.py
+---------------
+Once the CFG is a DAG (all loops collapsed into single super-nodes with
+cost_best/cost_worst already multiplied by their bounds), compute the
+overall best-case (shortest) and worst-case (longest) path cost from the
+entry node to any exit (`ret`) node, plus the actual path taken for each,
+via straightforward DP over a topological order.
+"""
+
+import networkx as nx
+
+
+def _cost_best(g, n):
+    d = g.nodes[n]
+    return d["cost_best"] if "cost_best" in d else d["cost"]
+
+
+def _cost_worst(g, n):
+    d = g.nodes[n]
+    return d["cost_worst"] if "cost_worst" in d else d["cost"]
+
+
+def analyze_paths(g, entry):
+    """Returns dict with best/worst total cycle counts and the node path
+    achieving each."""
+    topo = list(nx.topological_sort(g))
+
+    dp_best = {}
+    dp_worst = {}
+    parent_best = {}
+    parent_worst = {}
+
+    for n in topo:
+        preds = list(g.predecessors(n))
+        preds = [p for p in preds if p in dp_best]  # only already-processed preds
+        if n == entry or not preds:
+            dp_best[n] = _cost_best(g, n)
+            dp_worst[n] = _cost_worst(g, n)
+            parent_best[n] = None
+            parent_worst[n] = None
+        else:
+            bp = min(preds, key=lambda p: dp_best[p])
+            wp = max(preds, key=lambda p: dp_worst[p])
+            dp_best[n] = _cost_best(g, n) + dp_best[bp]
+            dp_worst[n] = _cost_worst(g, n) + dp_worst[wp]
+            parent_best[n] = bp
+            parent_worst[n] = wp
+
+    exit_nodes = [n for n, d in g.nodes(data=True) if d.get("is_exit")]
+    if not exit_nodes:
+        # fall back: any node with no successors
+        exit_nodes = [n for n in g.nodes if g.out_degree(n) == 0]
+
+    best_exit = min(exit_nodes, key=lambda n: dp_best[n])
+    worst_exit = max(exit_nodes, key=lambda n: dp_worst[n])
+
+    def trace(parent, n):
+        path = []
+        while n is not None:
+            path.append(n)
+            n = parent.get(n)
+        return list(reversed(path))
+
+    return {
+        "best_cycles": dp_best[best_exit],
+        "worst_cycles": dp_worst[worst_exit],
+        "best_path": trace(parent_best, best_exit),
+        "worst_path": trace(parent_worst, worst_exit),
+    }

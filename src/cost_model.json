@@ -1,0 +1,34 @@
+{
+  "_comment": "Cycle-cost model for a simple in-order x86-64 core. Keys are instruction mnemonic prefixes (matched longest-prefix-first). Edit freely to model a different micro-architecture. 'default' is used for anything unmatched.",
+
+  "mov":   1, "movz": 1, "movs": 1, "movzx": 1, "movsx": 1, "lea": 1,
+  "push":  1, "pop":  1,
+
+  "add": 1, "sub": 1, "and": 1, "or": 1, "xor": 1, "not": 1, "neg": 1,
+  "inc": 1, "dec": 1,
+  "sal": 1, "sar": 1, "shl": 1, "shr": 1, "rol": 1, "ror": 1,
+
+  "imul": 3, "mul": 3,
+  "idiv": 22, "div": 20,
+
+  "cmp": 1, "test": 1,
+
+  "jmp": 1,
+  "je": 2, "jne": 2, "jz": 2, "jnz": 2,
+  "jg": 2, "jge": 2, "jl": 2, "jle": 2,
+  "ja": 2, "jae": 2, "jb": 2, "jbe": 2,
+  "js": 2, "jns": 2, "jo": 2, "jno": 2,
+  "jp": 2, "jnp": 2, "jc": 2, "jnc": 2,
+
+  "call": 5,
+  "ret":  3, "leave": 2,
+
+  "nop": 1,
+
+  "cvt": 3, "add.s": 3, "mul.s": 4, "div.s": 12,
+  "movss": 1, "movsd": 1, "addss": 3, "mulss": 4, "divss": 12,
+  "addsd": 3, "mulsd": 5, "divsd": 14,
+  "pxor": 1, "xorps": 1, "xorpd": 1,
+
+  "default": 1
+}
