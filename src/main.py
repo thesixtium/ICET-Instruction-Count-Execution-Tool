@@ -25,6 +25,7 @@ from costmodel import load_cost_model, annotate_block_costs
 from loops import find_all_loop_headers, collapse_all_loops, loop_header_label
 from path_search import analyze_paths
 from stats import show_stats
+from inline_unroll import flatten_c_file
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -40,6 +41,15 @@ OPT_LEVEL = "O0"                       # gcc optimization level: O0/O1/O2/O3
                                         # bound matching)
 
 COST_MODEL_PATH = os.path.join(HERE, "cost_model.json")   # instruction cost table
+
+FLATTEN = False                        # if True, first fully inline every
+                                        # function call and fully unroll every
+                                        # constant-bound for-loop in C_FILE
+                                        # into a single function, and analyze
+                                        # that flattened function instead
+FLATTEN_OUT = None                     # output path for the flattened .c
+                                        # file; None -> C_FILE with a
+                                        # ".flat.c" suffix
 
 LOOP_BOUNDS_PATH = "examples/sumloop.loopbounds.json"
 # Path to a JSON file mapping loop header label -> bound, either an int
@@ -95,6 +105,12 @@ def main():
     loop_bounds_path = LOOP_BOUNDS_PATH
     keep_asm = KEEP_ASM
     show_asm_blocks = SHOW_ASM_BLOCKS
+
+    if FLATTEN:
+        flat_path = FLATTEN_OUT or (os.path.splitext(c_file)[0] + ".flat.c")
+        flatten_c_file(c_file, flat_path, entry=func_name)
+        print(f"Flattened '{c_file}' -> '{flat_path}' (fully inlined + unrolled)")
+        c_file = flat_path
 
     asm_path, asm_text = compile_c_to_asm(c_file, opt_level=opt_level)
 
