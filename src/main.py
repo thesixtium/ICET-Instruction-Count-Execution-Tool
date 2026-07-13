@@ -24,14 +24,15 @@ from asmcfg import compile_c_to_asm, parse_function_to_cfg, list_functions
 from costmodel import load_cost_model, annotate_block_costs
 from loops import find_all_loop_headers, collapse_all_loops, loop_header_label
 from path_search import analyze_paths
+from stats import show_stats
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ============================= CONFIGURATION =============================
 # Edit these constants and re-run: `python3 main.py`
 
-C_FILE = "../examples/simple.c"          # C source file to analyze
-FUNC_NAME = "compute"                  # function name to analyze
+C_FILE = "../examples/spiking_eegnet.c"          # C source file to analyze
+FUNC_NAME = "entry"                  # function name to analyze
 
 OPT_LEVEL = "O0"                       # gcc optimization level: O0/O1/O2/O3
                                         # (O0 recommended -- higher levels
@@ -48,6 +49,10 @@ LOOP_BOUNDS_PATH = "examples/sumloop.loopbounds.json"
 
 KEEP_ASM = True                       # keep the generated .s file around?
 SHOW_ASM_BLOCKS = True                # print every basic block + its cost?
+
+SHOW_STATS = True                     # print instruction/cycle stats and
+                                       # save bar-chart PNGs at the end?
+STATS_OUT_DIR = HERE                  # directory to save stat PNGs into
 # ===========================================================================
 
 
@@ -157,6 +162,9 @@ def main():
     print("  " + format_path(g, result["best_path"], "cost_best"))
     print("Worst-case path:")
     print("  " + format_path(g, result["worst_path"], "cost_worst"))
+
+    if SHOW_STATS:
+        show_stats(g, result, cost_model, func_name=func_name, out_dir=STATS_OUT_DIR)
 
     if not keep_asm:
         os.remove(asm_path)

@@ -8,7 +8,7 @@ loop bounds. After all loops are collapsed the graph is a DAG and a
 straightforward longest/shortest-path DP gives the WCET/BCET.
 """
 
-from collections import defaultdict
+from collections import defaultdict, Counter
 import networkx as nx
 
 
@@ -81,6 +81,20 @@ def _node_cost_worst(g, n):
     return d["cost_worst"] if "cost_worst" in d else d["cost"]
 
 
+def _node_insn_counts_best(g, n):
+    d = g.nodes[n]
+    return d["insn_counts_best"] if "insn_counts_best" in d else d.get("insn_counts", Counter())
+
+
+def _node_insn_counts_worst(g, n):
+    d = g.nodes[n]
+    return d["insn_counts_worst"] if "insn_counts_worst" in d else d.get("insn_counts", Counter())
+
+
+def _scale_counter(counter, factor):
+    return Counter({k: v * factor for k, v in counter.items()})
+
+
 def _collapse_one_loop(g, header, tails, loop_nodes, bounds, next_id):
     # Sub-DAG: induced edges among loop_nodes, minus the back edges themselves.
     back_edge_set = {(t, header) for t in tails}
@@ -94,17 +108,40 @@ def _collapse_one_loop(g, header, tails, loop_nodes, bounds, next_id):
     topo = list(nx.topological_sort(sub))
     dp_best = {}
     dp_worst = {}
+    parent_best = {}
+    parent_worst = {}
     for n in topo:
         preds = list(sub.predecessors(n))
         if n == header or not preds:
             dp_best[n] = _node_cost_best(g, n)
             dp_worst[n] = _node_cost_worst(g, n)
+            parent_best[n] = None
+            parent_worst[n] = None
         else:
-            dp_best[n] = _node_cost_best(g, n) + min(dp_best[p] for p in preds)
-            dp_worst[n] = _node_cost_worst(g, n) + max(dp_worst[p] for p in preds)
+            bp = min(preds, key=lambda p: dp_best[p])
+            wp = max(preds, key=lambda p: dp_worst[p])
+            dp_best[n] = _node_cost_best(g, n) + dp_best[bp]
+            dp_worst[n] = _node_cost_worst(g, n) + dp_worst[wp]
+            parent_best[n] = bp
+            parent_worst[n] = wp
 
     iter_best = min(dp_best[t] for t in tails)
     iter_worst = max(dp_worst[t] for t in tails)
+    best_tail = min(tails, key=lambda t: dp_best[t])
+    worst_tail = max(tails, key=lambda t: dp_worst[t])
+
+    def trace_insn_counts(parent, node_fn, tail):
+        counts = Counter()
+        n = tail
+        while n is not None:
+            counts += node_fn(g, n)
+            n = parent.get(n)
+        return counts
+
+    # instruction mix for a single traversal of the loop body along the
+    # same best/worst chain used to derive iter_best/iter_worst above
+    iter_insn_best = trace_insn_counts(parent_best, _node_insn_counts_best, best_tail)
+    iter_insn_worst = trace_insn_counts(parent_worst, _node_insn_counts_worst, worst_tail)
 
     label = loop_header_label(g, header)
     if label not in bounds:
@@ -137,13 +174,18 @@ def _collapse_one_loop(g, header, tails, loop_nodes, bounds, next_id):
     if is_do_while:
         new_cost_best = bound_min * iter_best
         new_cost_worst = bound_max * iter_worst
+        new_insn_best = _scale_counter(iter_insn_best, bound_min)
+        new_insn_worst = _scale_counter(iter_insn_worst, bound_max)
     else:
         new_cost_best = bound_min * iter_best + _node_cost_best(g, header)
         new_cost_worst = bound_max * iter_worst + _node_cost_worst(g, header)
+        new_insn_best = _scale_counter(iter_insn_best, bound_min) + _node_insn_counts_best(g, header)
+        new_insn_worst = _scale_counter(iter_insn_worst, bound_max) + _node_insn_counts_worst(g, header)
 
     entry_preds = [p for p, _u, _k in entry_edges]
 
     g.add_node(next_id, cost_best=new_cost_best, cost_worst=new_cost_worst,
+               insn_counts_best=new_insn_best, insn_counts_worst=new_insn_worst,
                is_exit=False, is_loop=True, loop_header_label=label,
                bound_min=bound_min, bound_max=bound_max,
                iter_best=iter_best, iter_worst=iter_worst,
