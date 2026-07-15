@@ -62,6 +62,10 @@ class LoopInfo:
     header_text: str               # e.g. "for (i = 0; i < n; i++)"
     resolved: bool
     bound: Optional[tuple] = None  # (min, max) if resolved
+    estimated: bool = False        # True if bound is a calculated [min, max]
+                                    # bracket (e.g. because it depends on an
+                                    # enclosing loop's counter) rather than
+                                    # one exact trip count
 
 
 # --------------------------------------------------------------------------
@@ -150,6 +154,97 @@ def _eval_const(node, consts=None):
     return None
 
 
+def _eval_range(node, consts=None, var_bounds=None):
+    """Best-effort *interval* evaluation. Returns (lo, hi) or None if the
+    expression depends on something with no known range at all.
+
+    This generalizes `_eval_const` (which only ever succeeds for a single
+    exact value) to also handle expressions built out of *bounded but
+    non-constant* variables -- specifically, enclosing loops' own counters.
+    `var_bounds` is a {name: (lo, hi)} table of such variables (populated
+    by the Walker below as it descends into nested loops, using each
+    outer loop's own inferred value range).
+
+    This is what lets a pattern like
+
+        for (uint32_t m = go * g; m < go * (g + 1); m++)
+
+    (where `go`/`g` are themselves bounded loop counters, not compile-time
+    constants) resolve to a calculated [min, max] trip-count bracket
+    instead of falling through to "ask a human", via ordinary interval
+    arithmetic over +, -, and * (the only operators that actually show up
+    in loop-bound expressions in practice). Anything else (/, %, shifts,
+    bitwise ops) is only evaluated when both operands already collapse to
+    a single exact point, in which case it defers to `_eval_const`.
+    """
+    consts = consts or {}
+    var_bounds = var_bounds or {}
+
+    if node is None:
+        return None
+
+    if isinstance(node, c_ast.ID):
+        if node.name in consts:
+            v = consts[node.name]
+            return (v, v)
+        if node.name in var_bounds:
+            return var_bounds[node.name]
+        return None
+
+    if isinstance(node, c_ast.Constant):
+        v = _eval_const(node, consts)
+        return None if v is None else (v, v)
+
+    if isinstance(node, c_ast.UnaryOp):
+        r = _eval_range(node.expr, consts, var_bounds)
+        if r is None:
+            return None
+        lo, hi = r
+        if node.op == "-":
+            return (-hi, -lo)
+        if node.op == "+":
+            return (lo, hi)
+        if node.op == "~":
+            return (~hi, ~lo)
+        return None
+
+    if isinstance(node, c_ast.BinaryOp):
+        l = _eval_range(node.left, consts, var_bounds)
+        r = _eval_range(node.right, consts, var_bounds)
+        if l is None or r is None:
+            return None
+        l_lo, l_hi = l
+        r_lo, r_hi = r
+        op = node.op
+        if op == "+":
+            return (l_lo + r_lo, l_hi + r_hi)
+        if op == "-":
+            return (l_lo - r_hi, l_hi - r_lo)
+        if op == "*":
+            products = (l_lo * r_lo, l_lo * r_hi, l_hi * r_lo, l_hi * r_hi)
+            return (min(products), max(products))
+        if l_lo == l_hi and r_lo == r_hi:
+            v = _eval_const(node, consts)
+            return None if v is None else (v, v)
+        return None
+
+    if isinstance(node, c_ast.Cast):
+        return _eval_range(node.expr, consts, var_bounds)
+
+    if isinstance(node, c_ast.TernaryOp):
+        cond = _eval_const(node.cond, consts)
+        if cond is not None:
+            branch = node.iftrue if cond else node.iffalse
+            return _eval_range(branch, consts, var_bounds)
+        t = _eval_range(node.iftrue, consts, var_bounds)
+        f = _eval_range(node.iffalse, consts, var_bounds)
+        if t is None or f is None:
+            return None
+        return (min(t[0], f[0]), max(t[1], f[1]))
+
+    return None
+
+
 def _var_name(node):
     if isinstance(node, c_ast.ID):
         return node.name
@@ -211,31 +306,35 @@ def _collect_known_consts(nodes):
     return consts
 
 
-def _parse_init(init, consts=None):
-    """Returns (var_name, start_value) or (None, None) if not a simple
-    `i = <const>` / `int i = <const>` initializer."""
+def _parse_init(init, consts=None, var_bounds=None):
+    """Returns (var_name, start_range) or (None, None) if not a simple
+    `i = <const-ish>` / `int i = <const-ish>` initializer. `start_range`
+    is a (lo, hi) interval -- a single point (v, v) for an ordinary
+    compile-time-constant start, or a wider bracket when the start
+    expression involves an enclosing loop's counter (see _eval_range)."""
     if isinstance(init, c_ast.DeclList) and len(init.decls) == 1:
         decl = init.decls[0]
-        return decl.name, _eval_const(decl.init, consts)
+        return decl.name, _eval_range(decl.init, consts, var_bounds)
     if isinstance(init, c_ast.Assignment) and init.op == "=":
-        return _var_name(init.lvalue), _eval_const(init.rvalue, consts)
+        return _var_name(init.lvalue), _eval_range(init.rvalue, consts, var_bounds)
     if isinstance(init, c_ast.Decl):
-        return init.name, _eval_const(init.init, consts)
+        return init.name, _eval_range(init.init, consts, var_bounds)
     return None, None
 
 
-def _parse_cond(cond, var, consts=None):
-    """Returns (op, limit) for `var <op> <const-ish>` (or the mirrored
-    `<const-ish> <op> var`, normalized so var is always the left side),
-    or (None, None)."""
+def _parse_cond(cond, var, consts=None, var_bounds=None):
+    """Returns (op, limit_range) for `var <op> <const-ish>` (or the
+    mirrored `<const-ish> <op> var`, normalized so var is always the left
+    side), or (None, None). `limit_range` is a (lo, hi) interval, same
+    convention as _parse_init's start_range."""
     if not isinstance(cond, c_ast.BinaryOp):
         return None, None
     if cond.op in ("<", "<=", ">", ">=", "!="):
         if _var_name(cond.left) == var:
-            limit = _eval_const(cond.right, consts)
+            limit = _eval_range(cond.right, consts, var_bounds)
             return cond.op, limit
         if _var_name(cond.right) == var:
-            limit = _eval_const(cond.left, consts)
+            limit = _eval_range(cond.left, consts, var_bounds)
             mirror = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "!=": "!="}
             return mirror[cond.op], limit
     return None, None
@@ -274,33 +373,30 @@ def _parse_step(nxt, var, consts=None):
     return None
 
 
-def _trip_count(start, limit, step, op):
-    """Exact iteration count for `for (i = start; i <op> limit; i += step)`,
-    or None if the shape doesn't statically terminate/isn't recognized."""
-    if start is None or limit is None or step is None or step == 0:
+def _trip_count_from_diff(diff, step, op):
+    """Exact iteration count given diff = (limit - start), or None if the
+    shape doesn't statically terminate/isn't recognized."""
+    if diff is None or step is None or step == 0:
         return None
     if op == "<":
         if step <= 0:
             return None
-        diff = limit - start
         return max(0, -(-diff // step))  # ceil division
     if op == "<=":
         if step <= 0:
             return None
-        diff = limit - start
         return 0 if diff < 0 else diff // step + 1
     if op == ">":
         if step >= 0:
             return None
-        diff = start - limit
+        diff = -diff
         return max(0, -(-diff // (-step)))
     if op == ">=":
         if step >= 0:
             return None
-        diff = start - limit
+        diff = -diff
         return 0 if diff < 0 else diff // (-step) + 1
     if op == "!=":
-        diff = limit - start
         if diff == 0:
             return 0
         if (diff > 0) != (step > 0):
@@ -311,9 +407,61 @@ def _trip_count(start, limit, step, op):
     return None
 
 
-def _infer_for_bound(node, consts=None):
+def _trip_count(start, limit, step, op):
+    """Exact iteration count for `for (i = start; i <op> limit; i += step)`,
+    or None if the shape doesn't statically terminate/isn't recognized."""
+    if start is None or limit is None:
+        return None
+    return _trip_count_from_diff(limit - start, step, op)
+
+
+def _trip_count_range(start_range, limit_range, step, op):
+    """Bracket the trip count between a min and max when `start`/`limit`
+    are intervals rather than single points (i.e. at least one of them
+    depends on an enclosing loop's counter). Trip count is monotonic in
+    (limit - start), so evaluating at the two "extreme corners" of the
+    interval box soundly brackets it -- this is exact (min==max) when
+    both ranges happen to be single points, which keeps ordinary
+    compile-time-constant loops behaving exactly as before."""
+    if start_range is None or limit_range is None:
+        return None
+    s_lo, s_hi = start_range
+    l_lo, l_hi = limit_range
+    diff_lo = l_lo - s_hi
+    diff_hi = l_hi - s_lo
+    n_a = _trip_count_from_diff(diff_lo, step, op)
+    n_b = _trip_count_from_diff(diff_hi, step, op)
+    if n_a is None or n_b is None:
+        return None
+    return (min(n_a, n_b), max(n_a, n_b))
+
+
+def _loop_var_value_range(start_range, limit_range, step, op):
+    """Estimate the range of values the loop counter itself takes on
+    during execution, so a *nested* loop that references it (e.g. an
+    inner loop bounded by an outer loop's `go`) has something to look
+    the variable up in via `var_bounds`. Deliberately conservative/loose
+    -- exactness isn't the goal here, a sane bracket is."""
+    s_lo, s_hi = start_range
+    l_lo, l_hi = limit_range
+    if step is not None and step > 0:
+        lo = s_lo
+        hi = l_hi if op == "<=" else l_hi - 1
+    elif step is not None and step < 0:
+        hi = s_hi
+        lo = l_lo if op == ">=" else l_lo + 1
+    else:
+        lo, hi = min(s_lo, l_lo), max(s_hi, l_hi)
+    if hi < lo:
+        hi = lo
+    return (lo, hi)
+
+
+def _infer_for_bound(node, consts=None, var_bounds=None):
     """Try to statically resolve a `for` loop's trip count. Returns
-    (min, max) or None.
+    (bound_range, loop_var, loop_var_range) where bound_range is a
+    (min, max) trip-count bracket (min==max for an exact bound), or
+    (None, None, None) if the loop's shape can't be pinned down at all.
 
     Handles the ordinary single-counter shape
     (`for (i = 0; i < N; i++)`), but also comma-separated init/update
@@ -321,9 +469,16 @@ def _infer_for_bound(node, consts=None):
     init clause as the candidate loop counter and matching it against
     the condition and whichever update clause updates that same
     variable -- the trip count only needs one internally-consistent
-    counter to be pinned down exactly, even if the loop carries extra
-    variables alongside it."""
+    counter to be pinned down, even if the loop carries extra variables
+    alongside it.
+
+    `var_bounds` (a {name: (lo, hi)} table of enclosing loops' own
+    counters) lets this resolve loops whose start/limit expressions
+    reference an outer loop's induction variable (e.g.
+    `for (m = go * g; m < go * (g + 1); m++)`) with a calculated
+    [min, max] bracket instead of giving up -- see _eval_range."""
     consts = consts or {}
+    var_bounds = var_bounds or {}
 
     init_items = (node.init.exprs if isinstance(node.init, c_ast.ExprList)
                   else [node.init])
@@ -331,11 +486,11 @@ def _infer_for_bound(node, consts=None):
                   else [node.next])
 
     for init_item in init_items:
-        var, start = _parse_init(init_item, consts)
-        if var is None or start is None:
+        var, start_range = _parse_init(init_item, consts, var_bounds)
+        if var is None or start_range is None:
             continue
-        op, limit = _parse_cond(node.cond, var, consts)
-        if op is None or limit is None:
+        op, limit_range = _parse_cond(node.cond, var, consts, var_bounds)
+        if op is None or limit_range is None:
             continue
         step = None
         for next_item in next_items:
@@ -344,10 +499,11 @@ def _infer_for_bound(node, consts=None):
                 break
         if step is None:
             continue
-        n = _trip_count(start, limit, step, op)
-        if n is not None:
-            return (n, n)
-    return None
+        n_range = _trip_count_range(start_range, limit_range, step, op)
+        if n_range is not None:
+            own_range = _loop_var_value_range(start_range, limit_range, step, op)
+            return n_range, var, own_range
+    return None, None, None
 
 
 def _header_text(node, kind):
@@ -407,26 +563,48 @@ def annotate_loops(entry_funcdef, filename="<source>", ast_root=None):
     consts = _collect_known_consts(scan_nodes)
 
     class Walker(c_ast.NodeVisitor):
+        def __init__(self):
+            # {name: (lo, hi)} for loop counters of loops we're currently
+            # nested inside, so an inner loop's bound expression can
+            # reference an outer loop's counter (see _eval_range /
+            # _infer_for_bound). Grown on entry to a loop, shrunk again
+            # once we're done walking its body.
+            self.var_bounds = {}
+
         def _handle(self, node, kind, body_attr):
             counter[0] += 1
             marker_id = counter[0]
             line = node.coord.line if node.coord else -1
 
+            loop_var = None
+            own_range = None
             if kind == "for":
-                bound = _infer_for_bound(node, consts)
+                bound, loop_var, own_range = _infer_for_bound(
+                    node, consts, self.var_bounds)
             else:
                 bound = None  # while/do-while: ask a human (see docstring)
+
+            estimated = bound is not None and bound[0] != bound[1]
 
             infos[marker_id] = LoopInfo(
                 marker_id=marker_id, kind=kind, file=filename, line=line,
                 header_text=_header_text(node, kind),
-                resolved=bound is not None, bound=bound)
+                resolved=bound is not None, bound=bound,
+                estimated=estimated)
+
+            added_var = False
+            if loop_var is not None and own_range is not None:
+                self.var_bounds[loop_var] = own_range
+                added_var = True
 
             body = _ensure_body_is_compound(node, body_attr)
             body.block_items.insert(0, _marker_call(marker_id))
 
             # recurse into the (possibly nested) body to find inner loops
             self.generic_visit(node)
+
+            if added_var:
+                del self.var_bounds[loop_var]
 
         def visit_For(self, node):
             self._handle(node, "for", "stmt")
