@@ -76,9 +76,24 @@ def make_decl(name, type_node, init=None):
                        type=type_node, init=init, bitsize=None, align=[])
 
 
+def _decay_array_param_type(type_node):
+    """A C function parameter declared with array syntax (`float x[16]`,
+    `float x[16][16][1][1]`) is really a pointer -- to the remaining
+    dimensions, for multi-dimensional arrays. pycparser preserves the
+    literal ArrayDecl from the signature, so if we reuse that node as-is
+    for the local variable we create during inlining, we end up trying to
+    initialize an array from another array/pointer with `=`, which is
+    invalid C. Strip exactly the outermost array dimension into a
+    PtrDecl, same as a real compiler would."""
+    if isinstance(type_node, c_ast.ArrayDecl):
+        return c_ast.PtrDecl(quals=[], type=type_node.type)
+    return type_node
+
+
 def rename_param_decl(param_decl, new_name, init_expr):
     d = copy.deepcopy(param_decl)
     d.name = new_name
+    d.type = _decay_array_param_type(d.type)
     _set_declname(d.type, new_name)
     d.init = init_expr
     return d
