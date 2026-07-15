@@ -1,3 +1,5 @@
 /.idea
 /src/__pycache__
 examples/spiking_eegnet.c
+examples/spiking_eegnet.flat.c
+examples/spiking_eegnet.flat.s

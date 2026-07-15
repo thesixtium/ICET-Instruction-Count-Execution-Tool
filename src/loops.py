@@ -11,23 +11,40 @@ straightforward longest/shortest-path DP gives the WCET/BCET.
 from collections import defaultdict, Counter
 import networkx as nx
 
+from loop_bounds import MARKER_CALL_RE
+
 
 def find_back_edges(g, entry):
     """Classic DFS-based back-edge detection (edges to a node still on the
-    recursion stack). Returns list of (u, v) edges."""
+    recursion stack). Returns list of (u, v) edges.
+
+    Implemented iteratively with an explicit stack -- a plain recursive
+    DFS blows Python's call-stack recursion limit on large flattened CFGs
+    (e.g. thousands of basic blocks chained in a row after inlining a big
+    kernel), since each block along a long chain is a separate stack
+    frame. The explicit stack has no such limit."""
     WHITE, GRAY, BLACK = 0, 1, 2
     color = {n: WHITE for n in g.nodes}
     back_edges = []
 
-    def visit(u):
-        color[u] = GRAY
-        for v in g.successors(u):
-            if color[v] == WHITE:
-                visit(v)
-            elif color[v] == GRAY:
-                back_edges.append((u, v))
-            # BLACK => forward/cross edge, ignore
-        color[u] = BLACK
+    def visit(start):
+        color[start] = GRAY
+        stack = [(start, iter(g.successors(start)))]
+        while stack:
+            u, succs = stack[-1]
+            advanced = False
+            for v in succs:
+                if color[v] == WHITE:
+                    color[v] = GRAY
+                    stack.append((v, iter(g.successors(v))))
+                    advanced = True
+                    break
+                elif color[v] == GRAY:
+                    back_edges.append((u, v))
+                # BLACK => forward/cross edge, ignore
+            if not advanced:
+                color[u] = BLACK
+                stack.pop()
 
     # visit from entry, and from any unreached node too (defensive)
     if entry in g:
@@ -69,6 +86,77 @@ def find_all_loop_headers(g, entry):
     for u, v in back_edges:
         headers[v].append(u)
     return {loop_header_label(g, h): h for h in headers}
+
+
+def _find_markers_in_nodes(g, nodes):
+    """Scan every instruction of every block in `nodes` for a `call
+    __wcet_marker_<id>` and return the list of ids found (order not
+    meaningful)."""
+    found = []
+    for n in nodes:
+        for _mnem, line in g.nodes[n]["insns"]:
+            m = MARKER_CALL_RE.match(line.strip())
+            if m:
+                found.append(int(m.group(1)))
+    return found
+
+
+def label_loops_from_markers(g, entry):
+    """Structurally find every loop in `g` (via back-edge / natural-loop
+    detection -- this part has never depended on gcc's label numbering)
+    and identify *which* loop is which using the `__wcet_marker_<id>`
+    call that loop_bounds.annotate_loops injected as the first statement
+    of its body in the C source, rather than gcc's arbitrary `.L4`/`.L9`
+    block labels (which vary with gcc version, optimization level, and
+    even unrelated code elsewhere in the file).
+
+    Stamps each loop header node with a `loop_header_label` attribute of
+    the form "loop_<marker_id>" (everything downstream -- collapse,
+    bound lookup -- already reads that attribute in preference to the
+    raw asm label; see loop_header_label() above).
+
+    Processes loops innermost-first and removes each loop's nodes from
+    the search space before looking at its parent, so a nested loop's
+    marker is never mistaken for its enclosing loop's marker.
+
+    Returns {label: (header_node, marker_id_or_None)}. marker_id is None
+    only if a loop was found with no recognizable marker at all (e.g. a
+    loop gcc synthesized that doesn't correspond to any source loop) --
+    this is rare at -O0 and such a loop is given a fallback block-id
+    label since it has no source identity to report.
+    """
+    back_edges = find_back_edges(g, entry)
+    headers = defaultdict(list)
+    for u, v in back_edges:
+        headers[v].append(u)
+
+    loops = []
+    for header, tails in headers.items():
+        nodes = natural_loop(g, header, tails)
+        loops.append((len(nodes), header, tails, nodes))
+    loops.sort(key=lambda c: c[0])  # innermost (fewest nodes) first
+
+    consumed = set()
+    result = {}
+    for _, header, _tails, nodes in loops:
+        search_space = nodes - consumed
+        markers = _find_markers_in_nodes(g, search_space)
+        consumed |= nodes
+
+        if len(markers) > 1:
+            raise RuntimeError(
+                f"Loop at header block {header} contains {len(markers)} "
+                f"unconsumed loop markers {markers}; can't uniquely tie it "
+                f"back to one source loop. This usually means the "
+                f"annotated .c file was edited (or recompiled from a "
+                f"different source) after the markers were injected -- "
+                f"regenerate it and try again.")
+        marker_id = markers[0] if markers else None
+        label = f"loop_{marker_id}" if marker_id is not None else f"__unmarked_block_{header}"
+
+        g.nodes[header]["loop_header_label"] = label
+        result[label] = (header, marker_id)
+    return result
 
 
 def _node_cost_best(g, n):

@@ -37,6 +37,8 @@ import copy
 from pycparser import c_parser, c_ast, c_generator, parse_file
 import os
 
+import loop_bounds
+
 
 # --------------------------------------------------------------------------
 # Parsing
@@ -370,7 +372,15 @@ def flatten_c_file(in_path, out_path, entry="main", rounds=6):
     call nested inside the body of a function that itself just got
     inlined). Loops are left completely alone: any `for`/`while`/`do`
     loop in the input survives verbatim (aside from calls inside its body
-    being inlined) in the output.
+    being inlined) in the output -- except that each one gets a
+    `__wcet_marker_<id>()` call injected as its first statement (see
+    loop_bounds.annotate_loops), so the compiled CFG can later identify
+    each loop by source identity instead of by gcc's `.Lx` label.
+
+    Returns (out_path, loop_infos) where loop_infos is
+    {marker_id: loop_bounds.LoopInfo} for every loop reachable from
+    `entry`, with exact bounds already filled in wherever they could be
+    statically inferred from the C source.
     """
     ast = parse_c(in_path)
 
@@ -401,14 +411,48 @@ def flatten_c_file(in_path, out_path, entry="main", rounds=6):
     ast.ext = [ext for ext in ast.ext if not isinstance(ext, c_ast.FuncDef)]
     ast.ext.append(entry_def)
 
+    print("[DEBUG] flatten_c_file: annotating loops (markers + static bound inference)", flush=True)
+    loop_infos = loop_bounds.annotate_loops(entry_def, filename=in_path, ast_root=ast)
+
     print("[DEBUG] flatten_c_file: CGenerator.visit starting", flush=True)
     generator = c_generator.CGenerator()
     generated = generator.visit(ast)
     print("[DEBUG] flatten_c_file: CGenerator.visit done, writing output file", flush=True)
     with open(out_path, "w") as f:
+        if loop_infos:
+            f.write(loop_bounds.marker_declarations(loop_infos))
+            f.write("\n")
         f.write(generated)
     print("[DEBUG] flatten_c_file: output file written", flush=True)
-    return out_path
+    return out_path, loop_infos
+
+
+def annotate_only(in_path, out_path, entry="main"):
+    """Like flatten_c_file, but for when FLATTEN is turned off: skip
+    inlining entirely, just braceify + inject loop markers + infer
+    static bounds for `entry`'s own loops, and write the result. Used so
+    the marker-based loop identification and source-level bound
+    inference work identically whether or not inlining happens.
+
+    Returns (out_path, loop_infos).
+    """
+    ast = parse_c(in_path)
+    funcdefs = {ext.decl.name: ext for ext in ast.ext if isinstance(ext, c_ast.FuncDef)}
+    if entry not in funcdefs:
+        raise ValueError(f"entry function '{entry}' not found; have: {list(funcdefs)}")
+
+    _braceify(ast)
+    entry_def = funcdefs[entry]
+    loop_infos = loop_bounds.annotate_loops(entry_def, filename=in_path, ast_root=ast)
+
+    generator = c_generator.CGenerator()
+    generated = generator.visit(ast)
+    with open(out_path, "w") as f:
+        if loop_infos:
+            f.write(loop_bounds.marker_declarations(loop_infos))
+            f.write("\n")
+        f.write(generated)
+    return out_path, loop_infos
 
 
 def main():
@@ -418,8 +462,10 @@ def main():
     ap.add_argument("--entry", default="main", help="function to inline into (default: main)")
     ap.add_argument("--rounds", type=int, default=6, help="max inline rounds")
     args = ap.parse_args()
-    flatten_c_file(args.input, args.output, entry=args.entry, rounds=args.rounds)
+    _, loop_infos = flatten_c_file(args.input, args.output, entry=args.entry, rounds=args.rounds)
     print(f"Wrote inlined '{args.entry}' to {args.output}")
+    resolved = sum(1 for li in loop_infos.values() if li.resolved)
+    print(f"Found {len(loop_infos)} loop(s), statically resolved {resolved} of them.")
 
 
 if __name__ == "__main__":
