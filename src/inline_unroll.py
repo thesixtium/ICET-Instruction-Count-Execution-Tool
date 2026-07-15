@@ -47,7 +47,10 @@ def parse_c(path):
         raise RuntimeError(
             f"fake_libc_include not found at {fake_libc} -- "
             "download it from https://github.com/eliben/pycparser/tree/main/utils/fake_libc_include")
-    return parse_file(path, use_cpp=True, cpp_path="gcc", cpp_args=cpp_args)
+    print(f"[DEBUG] parse_c: starting parse_file on {path}", flush=True)
+    result = parse_file(path, use_cpp=True, cpp_path="gcc", cpp_args=cpp_args)
+    print(f"[DEBUG] parse_c: finished parse_file on {path}", flush=True)
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -261,7 +264,9 @@ class LoopUnroller(c_ast.NodeVisitor):
             return None
 
         values = list(range(lo, limit, step))
+        print(f"[DEBUG] _try_unroll: var={var_name} lo={lo} limit={limit} step={step} trip_count={len(values)}", flush=True)
         if len(values) > 200000:
+            print(f"[DEBUG] _try_unroll: refusing absurdly large unroll ({len(values)} > 200000)", flush=True)
             return None  # refuse absurdly large unrolls
 
         body = node.stmt
@@ -291,9 +296,11 @@ class LoopUnroller(c_ast.NodeVisitor):
 
 
 def unroll_all_loops(node, rounds=6):
-    for _ in range(rounds):
+    for i in range(rounds):
+        print(f"[DEBUG] unroll_all_loops: round {i+1}/{rounds} starting", flush=True)
         unroller = LoopUnroller()
         unroller.visit(node)
+        print(f"[DEBUG] unroll_all_loops: round {i+1}/{rounds} done, changed={unroller.changed}", flush=True)
         if not unroller.changed:
             break
 
@@ -362,6 +369,7 @@ def _expand_stmt(stmt, funcdefs, call_stack, fresh):
         return None
 
     fname = call.name.name
+    print(f"[DEBUG] _expand_stmt: inlining call to '{fname}' (call_stack={call_stack})", flush=True)
     callee = funcdefs[fname]
     body = copy.deepcopy(callee.body)
 
@@ -403,10 +411,12 @@ def inline_all_calls(root, funcdefs, fresh, call_stack):
     class Walker(c_ast.NodeVisitor):
         def visit_Compound(self, n):
             if n.block_items:
+                print(f"[DEBUG] inline_all_calls: visiting Compound with {len(n.block_items)} block_items", flush=True)
                 new_items = []
                 for stmt in n.block_items:
                     expanded = _expand_stmt(stmt, funcdefs, call_stack, fresh)
                     if expanded is not None:
+                        print(f"[DEBUG] inline_all_calls: expanded a stmt into {len(expanded)} items", flush=True)
                         new_items.extend(expanded)
                     else:
                         new_items.append(stmt)
@@ -426,7 +436,9 @@ def flatten_c_file(in_path, out_path, entry="main", rounds=6):
     if entry not in funcdefs:
         raise ValueError(f"entry function '{entry}' not found; have: {list(funcdefs)}")
 
+    print("[DEBUG] flatten_c_file: _braceify starting", flush=True)
     _braceify(ast)
+    print("[DEBUG] flatten_c_file: _braceify done", flush=True)
 
     counter = [0]
 
@@ -436,18 +448,27 @@ def flatten_c_file(in_path, out_path, entry="main", rounds=6):
         return f"__f_{safe}_{counter[0]}"
 
     entry_def = funcdefs[entry]
-    for _ in range(rounds):
+    for r in range(rounds):
+        print(f"[DEBUG] flatten_c_file: driver round {r+1}/{rounds} -- unroll_all_loops start", flush=True)
         unroll_all_loops(entry_def.body)
+        print(f"[DEBUG] flatten_c_file: driver round {r+1}/{rounds} -- inline_all_calls start", flush=True)
         inline_all_calls(entry_def.body, funcdefs, fresh, call_stack={entry})
+        print(f"[DEBUG] flatten_c_file: driver round {r+1}/{rounds} -- done", flush=True)
+    print("[DEBUG] flatten_c_file: final unroll_all_loops pass starting", flush=True)
     unroll_all_loops(entry_def.body)  # one more pass in case inlining exposed new constant loops
+    print("[DEBUG] flatten_c_file: final unroll_all_loops pass done", flush=True)
 
     # keep only the entry function definition (everything else is inlined now)
     ast.ext = [ext for ext in ast.ext if not isinstance(ext, c_ast.FuncDef)]
     ast.ext.append(entry_def)
 
+    print("[DEBUG] flatten_c_file: CGenerator.visit starting", flush=True)
     generator = c_generator.CGenerator()
+    generated = generator.visit(ast)
+    print("[DEBUG] flatten_c_file: CGenerator.visit done, writing output file", flush=True)
     with open(out_path, "w") as f:
-        f.write(generator.visit(ast))
+        f.write(generated)
+    print("[DEBUG] flatten_c_file: output file written", flush=True)
     return out_path
 
 
