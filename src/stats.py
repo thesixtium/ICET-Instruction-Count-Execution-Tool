@@ -10,6 +10,15 @@ Instruction counts for the best/worst path already account for loop
 iteration bounds -- they're propagated through loops.py's collapse step
 and path_search.py's DP alongside the cycle costs, so a loop that runs
 [3, 10] times contributes 3x / 10x its body's instructions here, not 1x.
+
+In addition to the original best-vs-worst comparison charts, this module
+also produces a set of charts focused purely on the worst case: ranked
+(not side-by-side) bar charts limited to the top contributors, each
+paired with a cumulative-% Pareto line, plus a "concentration" donut
+chart. The worst-case path after loop collapsing can still contain
+thousands of nodes (mostly tiny non-loop blocks), which is why the old
+"every block on the path" chart rendered as an unreadable smear -- these
+new charts aggregate and rank instead of plotting everything.
 """
 
 import csv
@@ -69,6 +78,111 @@ def _path_block_costs(g, path, cost_field):
     return labels, costs
 
 
+# --------------------------------------------------------------------------
+# Worst-case-only helpers: ranked bar + cumulative-% Pareto line, and a
+# ranked bar with an explicit "everything else" bucket so the chart stays
+# readable no matter how many distinct items (instructions, blocks, loops)
+# there are.
+# --------------------------------------------------------------------------
+
+def _ranked_pareto_chart(ax, counter, ylabel, title, top_n=20, unit=""):
+    """Bar chart of the top `top_n` items (descending), plus a cumulative
+    percentage-of-total line on a secondary axis -- makes it immediately
+    clear how concentrated the cost is (e.g. "80% of cycles come from
+    these 5 instructions")."""
+    total = sum(counter.values())
+    items = counter.most_common(top_n)
+    if not items or total == 0:
+        ax.set_title(title + " (no data)")
+        return
+    labels = [k for k, _v in items]
+    vals = [v for _k, v in items]
+
+    x = range(len(labels))
+    ax.bar(x, vals, color="#C44E52")
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+
+    running = 0
+    cum_pct = []
+    for v in vals:
+        running += v
+        cum_pct.append(100.0 * running / total)
+
+    ax2 = ax.twinx()
+    ax2.plot(list(x), cum_pct, color="black", marker="o", markersize=3, linewidth=1.5)
+    ax2.set_ylim(0, 110)
+    ax2.set_ylabel("Cumulative % of total")
+    ax2.axhline(100, color="gray", linewidth=0.5, linestyle="--")
+
+    shown_pct = 100.0 * sum(vals) / total
+    ax.text(0.99, 0.95, f"top {len(labels)} = {shown_pct:.1f}% of total{unit}",
+             transform=ax.transAxes, ha="right", va="top", fontsize=8,
+             bbox=dict(boxstyle="round", fc="white", ec="gray", alpha=0.8))
+
+
+def _top_node_costs(g, nodes, cost_field, top_n=20):
+    """Rank the given graph nodes (blocks and/or collapsed loops) by
+    `cost_field` and return (top items, total-across-all-nodes) -- this
+    is what keeps the worst-case "where does the time go" chart readable
+    even when the collapsed CFG has thousands of nodes on the critical
+    path."""
+    items = []
+    for n in nodes:
+        d = g.nodes[n]
+        label = d.get("label") or f"block{n}"
+        cost = d.get(cost_field, d.get("cost", 0))
+        if cost > 0:
+            items.append((label, cost))
+    items.sort(key=lambda t: -t[1])
+    total = sum(c for _l, c in items)
+    return items[:top_n], total
+
+
+def _hotspot_bar_and_donut(fig, items_top, total, title_prefix, top_n=20):
+    """One figure, two panels: a ranked bar+Pareto chart of the top
+    contributors, and a donut chart showing how much of the total those
+    top contributors account for vs. everything else."""
+    ax_bar, ax_donut = fig.subplots(1, 2, gridspec_kw={"width_ratios": [2.2, 1]})
+
+    if not items_top or total == 0:
+        ax_bar.set_title(title_prefix + " (no data)")
+        ax_donut.axis("off")
+        return
+
+    labels = [t[0] for t in items_top]
+    vals = [t[1] for t in items_top]
+
+    x = range(len(labels))
+    ax_bar.bar(x, vals, color="#C44E52")
+    ax_bar.set_xticks(list(x))
+    ax_bar.set_xticklabels(labels, rotation=60, ha="right", fontsize=7)
+    ax_bar.set_ylabel("Worst-case cycles")
+    ax_bar.set_title(f"{title_prefix}: top {len(labels)} contributors")
+
+    running, cum_pct = 0, []
+    for v in vals:
+        running += v
+        cum_pct.append(100.0 * running / total)
+    ax2 = ax_bar.twinx()
+    ax2.plot(list(x), cum_pct, color="black", marker="o", markersize=3, linewidth=1.5)
+    ax2.set_ylim(0, 110)
+    ax2.set_ylabel("Cumulative % of shown total")
+
+    shown = sum(vals)
+    other = max(total - shown, 0)
+    donut_vals = [shown, other] if other > 0 else [shown]
+    donut_labels = [f"top {len(labels)}", "everything else"] if other > 0 else [f"top {len(labels)} (100%)"]
+    colors = ["#C44E52", "#DDDDDD"] if other > 0 else ["#C44E52"]
+    ax_donut.pie(
+        donut_vals, labels=donut_labels, colors=colors, autopct="%1.1f%%",
+        pctdistance=0.75, startangle=90,
+        wedgeprops=dict(width=0.4))
+    ax_donut.set_title("Share of worst-case cycles")
+
+
 def write_insn_counts_csv(best_insns, worst_insns, cost_model, func_name="function", out_dir="."):
     """Write one CSV with instructions as rows and best-case / worst-case
     counts (plus their cycle contributions) as columns."""
@@ -91,7 +205,7 @@ def write_insn_counts_csv(best_insns, worst_insns, cost_model, func_name="functi
     return path
 
 
-def show_stats(g, result, cost_model, func_name="function", out_dir="."):
+def show_stats(g, result, cost_model, func_name="function", out_dir=".", top_n=20):
     """Print instruction/cycle statistics for the best & worst paths, and
     save the following into out_dir:
       0. <func>_instruction_counts.csv    -- instructions as rows,
@@ -103,6 +217,20 @@ def show_stats(g, result, cost_model, func_name="function", out_dir="."):
       4. <func>_block_cost_distribution.png -- histogram of block costs
          across the whole loop-collapsed CFG (best-case & worst-case cost
          of every remaining node)
+
+      Worst-case-only (ranked, not side-by-side, so they stay readable no
+      matter how many distinct instructions/blocks there are):
+      5. <func>_worst_instruction_mix_ranked.png -- top instructions by
+         worst-case count, with a cumulative-% Pareto line
+      6. <func>_worst_cycles_by_instruction_ranked.png -- top instructions
+         by worst-case cycles, with a cumulative-% Pareto line
+      7. <func>_worst_case_hotspots.png -- top blocks/loops on the
+         worst-case path by cycle contribution, plus a donut showing how
+         much of the total those top contributors account for
+      8. <func>_worst_case_hotspots_all_nodes.png -- same as #7, but
+         ranked across every node in the loop-collapsed graph rather than
+         just the single worst-case path (useful when the worst path and
+         the "biggest loops overall" differ)
 
     Returns the list of saved file paths (CSV first, then PNGs).
     """
@@ -185,6 +313,56 @@ def show_stats(g, result, cost_model, func_name="function", out_dir="."):
     fig.savefig(p4, dpi=150)
     plt.close(fig)
     saved.append(p4)
+
+    # 5) worst-case instruction counts, ranked + Pareto (no best-case clutter)
+    fig, ax = plt.subplots(figsize=(10, 5.5))
+    _ranked_pareto_chart(ax, worst_insns, "Instruction count",
+                          f"{func_name}: worst-case instruction mix (top {top_n})",
+                          top_n=top_n, unit="x")
+    fig.tight_layout()
+    p5 = os.path.join(out_dir, f"{func_name}_worst_instruction_mix_ranked.png")
+    fig.savefig(p5, dpi=150)
+    plt.close(fig)
+    saved.append(p5)
+
+    # 6) worst-case cycles-by-instruction, ranked + Pareto
+    fig, ax = plt.subplots(figsize=(10, 5.5))
+    _ranked_pareto_chart(ax, worst_cycles_by_insn, "Cycles",
+                          f"{func_name}: worst-case cycles by instruction (top {top_n})",
+                          top_n=top_n, unit=" cyc")
+    fig.tight_layout()
+    p6 = os.path.join(out_dir, f"{func_name}_worst_cycles_by_instruction_ranked.png")
+    fig.savefig(p6, dpi=150)
+    plt.close(fig)
+    saved.append(p6)
+
+    # 7) worst-case hotspots along the worst-case path: which blocks/loops
+    # actually account for the cycles, ranked + share-of-total donut. This
+    # replaces "plot every block on the path" (unreadable once the path has
+    # thousands of tiny blocks) with "plot what actually matters".
+    top_items, path_total = _top_node_costs(g, result["worst_path"], "cost_worst", top_n=top_n)
+    fig = plt.figure(figsize=(13, 5.5))
+    _hotspot_bar_and_donut(fig, top_items, path_total,
+                            f"{func_name}: worst-case path", top_n=top_n)
+    fig.tight_layout()
+    p7 = os.path.join(out_dir, f"{func_name}_worst_case_hotspots.png")
+    fig.savefig(p7, dpi=150)
+    plt.close(fig)
+    saved.append(p7)
+
+    # 8) same idea, but ranked across every node in the collapsed graph
+    # (not just the single worst-case path) -- catches loops that are
+    # individually huge but happen to sit on a branch other than the exact
+    # worst path.
+    all_items, all_total = _top_node_costs(g, list(g.nodes), "cost_worst", top_n=top_n)
+    fig = plt.figure(figsize=(13, 5.5))
+    _hotspot_bar_and_donut(fig, all_items, all_total,
+                            f"{func_name}: whole graph", top_n=top_n)
+    fig.tight_layout()
+    p8 = os.path.join(out_dir, f"{func_name}_worst_case_hotspots_all_nodes.png")
+    fig.savefig(p8, dpi=150)
+    plt.close(fig)
+    saved.append(p8)
 
     print("Saved:")
     for p in saved:
