@@ -1,0 +1,54 @@
+{
+  "_comment": "Cycle-cost model for ARM Cortex-M7 (ARMv7E-M, Thumb-2 + FPU, 6-stage IN-ORDER DUAL-ISSUE superscalar pipeline). BUG FIX: previous version of this file was a copy of an x86-64 AT&T cost table; asmcfg.py compiles this target with arm-none-eabi-gcc -mthumb -mfpu=fpv5-d16 -mfloat-abi=hard (see processors.DIALECT_ARM_THUMB), which emits the same Thumb-2/VFP mnemonic set as Cortex-M4F, none of which matched the old x86 keys. IMPORTANT CAVEAT, unlike the M3/M4F files: Arm deliberately removed the per-instruction cycle-count table from the public Cortex-M7 Technical Reference Manual (DDI 0489) -- confirmed by an ST engineer on the ST community forum: 'They indeed removed this information from the Instruction set summary chapter in the Cortex-M7 TRM' -- https://community.st.com/t5/stm32-mcus-products/cortex-m7-cpi/td-p/238755 . The M7 TRM itself is at https://www.pjrc.com/teensy/DDI0489F_cortex_m7_trm.pdf if you want to check yourself. Reason given: dual-issue, branch prediction, an instruction/data cache, and AXI/AHB bus-matrix latencies all make a single flat per-mnemonic number far less meaningful than it was for the in-order M3/M4. What IS documented: (1) the M7 is '100% binary compatible with the existing Cortex-M processors' and reuses the same Thumb-2 instruction encoding (ST PM0253 Cortex-M7 programming manual: https://www.st.com/resource/en/programming_manual/pm0253-stm32f7-series-and-stm32h7-series-cortexm7-processor-programming-manual-stmicroelectronics.pdf), so as a FLOOR this file reuses the ARMCortexM4F.json integer/FPU numbers rather than inventing new ones; (2) per Microchip/Atmel's SAM S70/E70/V7x optimization app note, integer MAC (MLA/MLS) improves from 2 cycles (M4) to 1 cycle on M7 due to dual issue, and floating-point MAC drops from a flat 3 cycles to a 2-4 cycle range -- https://ww1.microchip.com/downloads/en/Appnotes/Atmel-44047-Cortex-M7-Microcontroller-Optimize-Usage-SAM-V71-V70-E70-S70-Architecture_Application-note_032016.pdf . Given all of this, treat every number in this file as a documented UPPER-BOUND placeholder inherited from the M4F table (dual-issue can only make M7 code faster than this, never slower, assuming no cache-miss stalls), not an authoritative M7-specific figure -- if you need real M7 WCET numbers, either cycle-count on real silicon (DWT->CYCCNT) or contact Arm for the confidential M7 Integration and Implementation Manual, which is licensee-only.",
+
+  "movs": 1, "mov": 1, "movw": 1, "movt": 1, "mvn": 1, "mvns": 1, "adr": 1,
+  "adds": 1, "add": 1, "adcs": 1, "adc": 1,
+  "subs": 1, "sub": 1, "sbcs": 1, "sbc": 1, "rsbs": 1, "rsb": 1,
+
+  "muls": 1, "mul": 1, "mla": 1, "mls": 1,
+  "smull": 4, "umull": 4, "smlal": 5, "umlal": 5,
+  "sdiv": 7, "udiv": 7,
+
+  "ssat": 1, "usat": 1,
+  "cmp": 1, "cmn": 1,
+  "ands": 1, "and": 1, "eors": 1, "eor": 1, "orrs": 1, "orr": 1, "orn": 1,
+  "bics": 1, "bic": 1, "tst": 1, "teq": 1,
+
+  "lsls": 1, "lsl": 1, "lsrs": 1, "lsr": 1, "asrs": 1, "asr": 1,
+  "rors": 1, "ror": 1, "rrx": 1, "clz": 1,
+
+  "ldrsb": 2, "ldrsh": 2, "ldrb": 2, "ldrh": 2, "ldrd": 3, "ldr": 2,
+  "ldmia": 3, "ldm": 3,
+  "strsb": 2, "strsh": 2, "strb": 2, "strh": 2, "strd": 3, "str": 2,
+  "stmia": 3, "stm": 3,
+  "push": 3, "pop": 3,
+  "ldrex": 2, "strex": 2, "clrex": 1,
+
+  "beq": 3, "bne": 3, "bcs": 3, "bhs": 3, "bcc": 3, "blo": 3, "bmi": 3,
+  "bpl": 3, "bvs": 3, "bvc": 3, "bhi": 3, "bls": 3, "bge": 3, "blt": 3,
+  "bgt": 3, "ble": 3, "cbz": 3, "cbnz": 3, "tbb": 5, "tbh": 5,
+  "bfc": 1, "bfi": 1,
+  "bl": 3, "blx": 3, "bx": 3, "b": 3,
+
+  "it": 1, "ite": 1, "itt": 1, "ittt": 1, "itttt": 1,
+  "cpsid": 2, "cpsie": 2, "mrs": 2, "msr": 2,
+  "sxth": 1, "sxtb": 1, "uxth": 1, "uxtb": 1,
+  "ubfx": 1, "sbfx": 1,
+  "rev16": 1, "revsh": 1, "rev": 1, "rbit": 1,
+  "sev": 1, "wfe": 2, "wfi": 2, "nop": 1,
+  "isb": 3, "dmb": 1, "dsb": 1,
+
+  "vadd": 1, "vsub": 1,
+  "vmul": 3, "vmla": 3, "vmls": 3, "vnmla": 3, "vnmls": 3, "vnmul": 3,
+  "vfma": 3, "vfms": 3, "vfnma": 3, "vfnms": 3,
+  "vsqrt": 14, "vdiv": 14,
+  "vmov": 1, "vldr": 1, "vstr": 1,
+  "vldm": 2, "vstm": 2, "vpush": 2, "vpop": 2,
+  "vcmpe": 1, "vcmp": 1, "vcvtr": 1, "vcvt": 1, "vneg": 1, "vabs": 1,
+  "vmrs": 1, "vmsr": 1,
+
+  "default": 1,
+
+  "wattage": 0.15,
+  "freq": 216
+}

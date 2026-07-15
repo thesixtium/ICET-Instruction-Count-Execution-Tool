@@ -1,0 +1,45 @@
+{
+  "_comment": "Cycle-cost model for ARM Cortex-M3 (ARMv7-M, Thumb-2, 3-stage pipeline, no FPU). BUG FIX: the previous version of this file was a byte-for-byte copy of an x86-64 AT&T cost table (mov/lea/imul/jne/call/ret/...). asmcfg.py compiles this target with arm-none-eabi-gcc -mthumb (see processors.DIALECT_ARM_THUMB) and emits Thumb-2 mnemonics like 'movs'/'ldr'/'bne'/'bl'/'push', none of which ever matched an x86 key, so every block was silently priced via the 'default' fallback. Keys below are the real Thumb-2 mnemonics gcc -fverbose-asm emits, matched longest-prefix-first (see costmodel.py). PRIMARY SOURCE for every 'Cycles' value: Arm Cortex-M3 Technical Reference Manual (DDI 0337), Instruction Timing chapter / 'Cortex-M3 instruction set summary' table -- official copy: https://developer.arm.com/documentation/ddi0337/e/BABBCJII ; a plain-text mirror of the same table (used to pull the numbers below) is at https://os.mbed.com/media/uploads/4180_1/cortexm3_instructions.htm . All counts assume zero wait-state flash/SRAM (the TRM's own stated assumption) -- add wait states yourself if your target's flash isn't running 0-WS. Notation from the TRM: P = pipeline-refill cycles (1-3, depends on alignment/speculation) -- this file uses P=2 as a representative fixed value so every branch/call gets a single WCET-oriented number instead of a range; N = number of registers in a load/store-multiple list -- this file uses N=2 as a representative value for the same reason. If your code has unusually large LDM/STM/PUSH/POP register lists, look up the real N in the TRM table linked above and adjust those entries. Conditional branches are priced at their TAKEN cost (1+P), which is deliberately the more conservative (larger) of the two documented cases (1 cycle not-taken vs 1+P taken) since this is a WCET tool.",
+
+  "movs": 1, "mov": 1, "movw": 1, "movt": 1, "mvn": 1, "mvns": 1, "adr": 1,
+  "adds": 1, "add": 1, "adcs": 1, "adc": 1,
+  "subs": 1, "sub": 1, "sbcs": 1, "sbc": 1, "rsbs": 1, "rsb": 1,
+
+  "muls": 1, "mul": 1, "mla": 2, "mls": 2,
+  "smull": 4, "umull": 4, "smlal": 5, "umlal": 5,
+  "sdiv": 7, "udiv": 7,
+
+  "ssat": 1, "usat": 1,
+  "cmp": 1, "cmn": 1,
+  "ands": 1, "and": 1, "eors": 1, "eor": 1, "orrs": 1, "orr": 1, "orn": 1,
+  "bics": 1, "bic": 1, "tst": 1, "teq": 1,
+
+  "lsls": 1, "lsl": 1, "lsrs": 1, "lsr": 1, "asrs": 1, "asr": 1,
+  "rors": 1, "ror": 1, "rrx": 1, "clz": 1,
+
+  "ldrsb": 2, "ldrsh": 2, "ldrb": 2, "ldrh": 2, "ldrd": 3, "ldr": 2,
+  "ldmia": 3, "ldm": 3,
+  "strsb": 2, "strsh": 2, "strb": 2, "strh": 2, "strd": 3, "str": 2,
+  "stmia": 3, "stm": 3,
+  "push": 3, "pop": 3,
+  "ldrex": 2, "strex": 2, "clrex": 1,
+
+  "beq": 3, "bne": 3, "bcs": 3, "bhs": 3, "bcc": 3, "blo": 3, "bmi": 3,
+  "bpl": 3, "bvs": 3, "bvc": 3, "bhi": 3, "bls": 3, "bge": 3, "blt": 3,
+  "bgt": 3, "ble": 3, "cbz": 3, "cbnz": 3, "tbb": 5, "tbh": 5,
+  "bfc": 1, "bfi": 1,
+  "bl": 3, "blx": 3, "bx": 3, "b": 3,
+
+  "it": 1, "ite": 1, "itt": 1, "ittt": 1, "itttt": 1,
+  "cpsid": 2, "cpsie": 2, "mrs": 2, "msr": 2,
+  "sxth": 1, "sxtb": 1, "uxth": 1, "uxtb": 1,
+  "ubfx": 1, "sbfx": 1,
+  "rev16": 1, "revsh": 1, "rev": 1, "rbit": 1,
+  "sev": 1, "wfe": 2, "wfi": 2, "nop": 1,
+  "isb": 3, "dmb": 1, "dsb": 1,
+
+  "default": 1,
+
+  "wattage": 0.05,
+  "freq": 72
+}

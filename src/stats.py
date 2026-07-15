@@ -205,6 +205,99 @@ def write_insn_counts_csv(best_insns, worst_insns, cost_model, func_name="functi
     return path
 
 
+def write_processor_comparison_csv(summaries, func_name="function", out_dir="."):
+    """Write one CSV comparing every processor: bcet_cycles, wcet_cycles,
+    and wcet/bcet ratio, sorted fastest (lowest WCET) to slowest."""
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"{func_name}_processor_comparison.csv")
+    rows = sorted(summaries.items(), key=lambda kv: kv[1]["worst_cycles"])
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["processor", "bcet_cycles", "wcet_cycles", "wcet_bcet_ratio"])
+        for name, s in rows:
+            b, w = s["best_cycles"], s["worst_cycles"]
+            ratio = (w / b) if b else float("nan")
+            writer.writerow([name, b, w, f"{ratio:.3f}"])
+    return path
+
+
+def compare_processors(summaries, func_name="function", out_dir=".", top_n=20):
+    """Given `summaries`: {processor_name -> {"best_cycles", "worst_cycles",
+    "best_insn_counts", "worst_insn_counts"}}, save:
+      0. <func>_processor_comparison.csv   -- bcet/wcet/ratio per processor
+      1. <func>_processor_bcet_vs_wcet.png -- grouped bar, BCET vs WCET per
+         processor (x-axis sorted fastest -> slowest by WCET)
+      2. <func>_processor_wcet_ranked.png  -- single ranked bar of WCET per
+         processor, annotated with cycle counts, fastest -> slowest
+
+    Returns the list of saved file paths (CSV first, then PNGs).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    saved = []
+
+    if not summaries:
+        print("No processor results to compare.")
+        return saved
+
+    csv_path = write_processor_comparison_csv(summaries, func_name=func_name, out_dir=out_dir)
+    saved.append(csv_path)
+
+    ordered_names = sorted(summaries, key=lambda n: summaries[n]["worst_cycles"])
+    best_counter = Counter({n: summaries[n]["best_cycles"] for n in ordered_names})
+    worst_counter = Counter({n: summaries[n]["worst_cycles"] for n in ordered_names})
+
+    # 1) grouped bar: BCET vs WCET per processor
+    n_bars = max(1, len(ordered_names))
+    fig, ax = plt.subplots(figsize=(max(6, 0.8 * n_bars), 5.5))
+    x = range(len(ordered_names))
+    width = 0.38
+    b_vals = [best_counter[n] for n in ordered_names]
+    w_vals = [worst_counter[n] for n in ordered_names]
+    ax.bar([i - width / 2 for i in x], b_vals, width, label="Best case (BCET)", color="#4C72B0")
+    ax.bar([i + width / 2 for i in x], w_vals, width, label="Worst case (WCET)", color="#C44E52")
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(ordered_names, rotation=45, ha="right")
+    ax.set_ylabel("Cycles")
+    ax.set_title(f"{func_name}: BCET vs WCET across processors")
+    ax.legend()
+    fig.tight_layout()
+    p1 = os.path.join(out_dir, f"{func_name}_processor_bcet_vs_wcet.png")
+    fig.savefig(p1, dpi=150)
+    plt.close(fig)
+    saved.append(p1)
+
+    # 2) ranked WCET-only bar, annotated, fastest -> slowest
+    fig, ax = plt.subplots(figsize=(max(6, 0.8 * n_bars), 5.5))
+    bars = ax.bar(list(x), w_vals, color="#C44E52")
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(ordered_names, rotation=45, ha="right")
+    ax.set_ylabel("Worst-case cycles (WCET)")
+    ax.set_title(f"{func_name}: WCET ranked across processors (fastest -> slowest)")
+    for rect, v in zip(bars, w_vals):
+        ax.text(rect.get_x() + rect.get_width() / 2, rect.get_height(),
+                f"{v}", ha="center", va="bottom", fontsize=8)
+    fig.tight_layout()
+    p2 = os.path.join(out_dir, f"{func_name}_processor_wcet_ranked.png")
+    fig.savefig(p2, dpi=150)
+    plt.close(fig)
+    saved.append(p2)
+
+    print(f"\n=== Processor comparison for '{func_name}' ===\n")
+    width = max(len(n) for n in ordered_names)
+    print(f"  {'processor':<{width}}  {'BCET':>10}  {'WCET':>10}  {'ratio':>7}")
+    for n in ordered_names:
+        b, w = best_counter[n], worst_counter[n]
+        ratio = (w / b) if b else float("nan")
+        print(f"  {n:<{width}}  {b:>10}  {w:>10}  {ratio:>7.3f}")
+    print()
+
+    print("Saved:")
+    for p in saved:
+        print(f"  {p}")
+
+    return saved
+
+
 def show_stats(g, result, cost_model, func_name="function", out_dir=".", top_n=20):
     """Print instruction/cycle statistics for the best & worst paths, and
     save the following into out_dir:

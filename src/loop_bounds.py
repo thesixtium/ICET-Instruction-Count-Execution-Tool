@@ -46,12 +46,19 @@ from pycparser import c_ast, c_generator
 
 MARKER_PREFIX = "__wcet_marker_"
 
-# Matches the `call __wcet_marker_<id>` (or `...@PLT` under PIE) instruction
-# that a marker compiles down to, so the compiled CFG can be tied back to
-# the exact source loop that produced each block -- this is the only place
-# in the whole pipeline that ever looks at a raw assembly line to find a
-# loop, and it's looking for OUR label, not gcc's.
-MARKER_CALL_RE = re.compile(r"^call\s+" + re.escape(MARKER_PREFIX) + r"(\d+)(?:@PLT)?\b")
+# Matches the call instruction a marker compiles down to, so the compiled
+# CFG can be tied back to the exact source loop that produced each block --
+# this is the only place in the whole pipeline that ever looks at a raw
+# assembly line to find a loop, and it's looking for OUR label, not gcc's.
+#
+# The mnemonic itself is architecture-dependent even though the callee name
+# is always literally "__wcet_marker_<id>": x86-64 emits `call`, ARM
+# (Thumb-2 or classic) emits `bl`, and AVR emits `call` for calls to an
+# external/undefined symbol like this marker (or, rarely, `rcall` if a
+# future AVR toolchain decided it was in relative-branch range) -- so all
+# of those are accepted here rather than hard-coding just `call`.
+MARKER_CALL_RE = re.compile(
+    r"^(?:call|bl|rcall)\s+" + re.escape(MARKER_PREFIX) + r"(\d+)(?:@PLT)?\b")
 
 
 @dataclass

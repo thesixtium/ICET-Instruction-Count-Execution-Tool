@@ -1,0 +1,35 @@
+{
+  "_comment": "Cycle-cost model for the FriendlyARM Micro2440 SDK's Samsung S3C2440A SoC, which is built around an ARM920T core (5-stage pipeline, ARMv4T ISA, classic 32-bit ARM instruction encoding, no Thumb used here). BUG FIX: previous version of this file was a copy of an x86-64 AT&T cost table; asmcfg.py compiles this target with arm-none-eabi-gcc -march=armv4t -marm (see processors.DIALECT_ARM_CLASSIC), i.e. classic '@'-comment 32-bit ARM assembly ('mov'/'ldr'/'bne'/'bl'/'swp'/...), none of which matched the old x86 keys, and which ALSO differs from the Thumb-2 mnemonics used by the Cortex-M targets in this same pipeline (e.g. no 'movs'/'push'/'pop' -- classic ARM uses predicated 'mov'/'stmfd'/'ldmfd' instead). SOURCE: the ARM920T's integer core is an ARM9TDMI (confirmed by the ARM920T Technical Reference Manual, DDI 0151: https://developer.arm.com/documentation/ddi0151/latest/), and ARM9TDMI's own TRM only documents timing in terms of internal pipeline stages rather than a flat per-mnemonic table, so the numbers below instead come from Table B3.6 'ARM9TDMI (ARMv4T) instruction cycle timings' in Sloss/Symes/Wright, 'ARM System Developer's Guide' (the standard reference for this, cited throughout ARM's own literature) -- a scanned copy of that appendix: https://gab.wallawalla.edu/~curt.nelson/cptr380/textbook/advanced%20material/Appendix_B3.pdf . As with the Cortex-M files, M = multiplier iteration cycles (1-4, depends on the operand's bit pattern -- see Table B3.5 in the same appendix) and N = number of registers in a load/store-multiple list; this file uses M=2 and N=2 as representative WCET-oriented constants rather than trying to special-case operand values, since this cost model has no way to know them statically. Zero-wait-state memory is assumed, matching the S3C2440A running from its internal SRAM/cache rather than stalling on external SDRAM refresh -- if your build runs from external memory, treat these numbers as optimistic and add wait states per the S3C2440A user manual's memory-controller timing chapter.",
+
+  "mov": 1, "mvn": 1,
+  "add": 1, "adc": 1,
+  "sub": 1, "sbc": 1, "rsb": 1, "rsc": 1,
+  "and": 1, "orr": 1, "eor": 1, "bic": 1,
+  "cmp": 1, "cmn": 1, "tst": 1, "teq": 1,
+  "clz": 1,
+
+  "mul": 2, "mla": 2,
+  "umull": 3, "umlal": 3, "smull": 3, "smlal": 3,
+
+  "ldrb": 1, "ldrh": 1, "ldrsb": 1, "ldrsh": 1,
+  "ldr": 1,
+  "ldmfd": 2, "ldmia": 2, "ldmea": 2, "ldmib": 2, "ldmda": 2, "ldmdb": 2, "ldm": 2,
+  "strb": 1, "strh": 1,
+  "str": 1,
+  "stmfd": 2, "stmia": 2, "stmea": 2, "stmib": 2, "stmda": 2, "stmdb": 2, "stm": 2,
+
+  "swpb": 2, "swp": 2,
+
+  "b": 3, "bl": 3, "bx": 3,
+
+  "mcr": 1, "mrc": 1, "mrs": 1, "msr": 1,
+  "ldc": 1, "stc": 1, "cdp": 1,
+  "swi": 3,
+
+  "nop": 1,
+
+  "default": 1,
+
+  "wattage": 0.4,
+  "freq": 400
+}

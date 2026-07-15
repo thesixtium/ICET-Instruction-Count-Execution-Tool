@@ -1,0 +1,54 @@
+{
+  "_comment": "Cycle-cost model for ARM Cortex-M4F (ARMv7E-M, Thumb-2 + single-precision FPU, 3-stage decoupled pipeline). BUG FIX: previous version of this file was a copy of an x86-64 AT&T cost table; asmcfg.py compiles this target with arm-none-eabi-gcc -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard (see processors.DIALECT_ARM_THUMB), which emits Thumb-2 + VFPv4-SP mnemonics ('movs'/'vadd.f32'/'bne'/...), none of which matched the old x86 keys. INTEGER instruction cycle counts: Arm Cortex-M4 Technical Reference Manual (DDI 0439), 'Cortex-M4 instructions and their cycle counts' (Table 3-1) -- https://developer.arm.com/documentation/ddi0439/b/CHDDIGAC ; the integer core timing is identical to Cortex-M3's published table (mirror used to pull numbers: https://os.mbed.com/media/uploads/4180_1/cortexm3_instructions.htm). Same P=2 (pipeline refill) / N=2 (load-store-multiple register count) conservative-WCET conventions as ARMCortexM3.json -- see that file's _comment for the reasoning; adjust if your real LDM/STM/PUSH/POP lists are longer. FPU (single-precision, 'Sd,Sn,Sm' VFPv4) cycle counts: Cortex-M4 TRM Chapter 7 / Table 7.1 (FPU instruction set) -- same DDI 0439 document, FPU chapter: https://developer.arm.com/documentation/ddi0439/b/BEHJADED ; a secondary source that reproduces the same table in a readable form is Nuvoton AN0012 'NuMicro M4 DSP', Table 1-3 'Operations and Clocks of Single-Precision Floating-Point Number': https://www.nuvoton.com/export/resource-files/en-us--AN_0012_NuMicro_M4_DSP_EN_Rev1.00.pdf . Per the TRM: VDIV/VSQRT take 14 cycles when their result is actually consumed by a following instruction, but can overlap with up to 14 following *integer-only* instructions and appear nearly free if the compiler schedules independent integer work after them -- this file prices them at the pessimistic 14-cycle figure, which is the safe (WCET) choice; if you want tighter numbers for FPU-heavy code, read the 'Floating-point instructions' section of the TRM chapter above and account for the overlap manually.",
+
+  "movs": 1, "mov": 1, "movw": 1, "movt": 1, "mvn": 1, "mvns": 1, "adr": 1,
+  "adds": 1, "add": 1, "adcs": 1, "adc": 1,
+  "subs": 1, "sub": 1, "sbcs": 1, "sbc": 1, "rsbs": 1, "rsb": 1,
+
+  "muls": 1, "mul": 1, "mla": 2, "mls": 2,
+  "smull": 4, "umull": 4, "smlal": 5, "umlal": 5,
+  "sdiv": 7, "udiv": 7,
+
+  "ssat": 1, "usat": 1,
+  "cmp": 1, "cmn": 1,
+  "ands": 1, "and": 1, "eors": 1, "eor": 1, "orrs": 1, "orr": 1, "orn": 1,
+  "bics": 1, "bic": 1, "tst": 1, "teq": 1,
+
+  "lsls": 1, "lsl": 1, "lsrs": 1, "lsr": 1, "asrs": 1, "asr": 1,
+  "rors": 1, "ror": 1, "rrx": 1, "clz": 1,
+
+  "ldrsb": 2, "ldrsh": 2, "ldrb": 2, "ldrh": 2, "ldrd": 3, "ldr": 2,
+  "ldmia": 3, "ldm": 3,
+  "strsb": 2, "strsh": 2, "strb": 2, "strh": 2, "strd": 3, "str": 2,
+  "stmia": 3, "stm": 3,
+  "push": 3, "pop": 3,
+  "ldrex": 2, "strex": 2, "clrex": 1,
+
+  "beq": 3, "bne": 3, "bcs": 3, "bhs": 3, "bcc": 3, "blo": 3, "bmi": 3,
+  "bpl": 3, "bvs": 3, "bvc": 3, "bhi": 3, "bls": 3, "bge": 3, "blt": 3,
+  "bgt": 3, "ble": 3, "cbz": 3, "cbnz": 3, "tbb": 5, "tbh": 5,
+  "bfc": 1, "bfi": 1,
+  "bl": 3, "blx": 3, "bx": 3, "b": 3,
+
+  "it": 1, "ite": 1, "itt": 1, "ittt": 1, "itttt": 1,
+  "cpsid": 2, "cpsie": 2, "mrs": 2, "msr": 2,
+  "sxth": 1, "sxtb": 1, "uxth": 1, "uxtb": 1,
+  "ubfx": 1, "sbfx": 1,
+  "rev16": 1, "revsh": 1, "rev": 1, "rbit": 1,
+  "sev": 1, "wfe": 2, "wfi": 2, "nop": 1,
+  "isb": 3, "dmb": 1, "dsb": 1,
+
+  "vadd": 1, "vsub": 1,
+  "vmul": 3, "vmla": 3, "vmls": 3, "vnmla": 3, "vnmls": 3, "vnmul": 3,
+  "vfma": 3, "vfms": 3, "vfnma": 3, "vfnms": 3,
+  "vsqrt": 14, "vdiv": 14,
+  "vmov": 1, "vldr": 1, "vstr": 1,
+  "vldm": 2, "vstm": 2, "vpush": 2, "vpop": 2,
+  "vcmpe": 1, "vcmp": 1, "vcvtr": 1, "vcvt": 1, "vneg": 1, "vabs": 1,
+  "vmrs": 1, "vmsr": 1,
+
+  "default": 1,
+
+  "wattage": 0.03,
+  "freq": 80
+}

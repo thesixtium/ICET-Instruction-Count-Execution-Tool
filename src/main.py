@@ -33,14 +33,14 @@ numbering happens to be.
 
 import json
 import os
-import sys
 
 from asmcfg import compile_c_to_asm, parse_function_to_cfg, list_functions
 from costmodel import load_cost_model, annotate_block_costs
 from loops import collapse_all_loops, label_loops_from_markers
 from path_search import analyze_paths
-from stats import show_stats
+from stats import show_stats, compare_processors
 from inline_unroll import flatten_c_file, annotate_only
+from processors import get_processor_config, PROCESSOR_CONFIGS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -55,7 +55,35 @@ OPT_LEVEL = "O0"                       # gcc optimization level: O0/O1/O2/O3
                                         # restructure loops and may confuse
                                         # bound matching)
 
-COST_MODEL_PATH = os.path.join(HERE, "cost_model.json")   # instruction cost table
+PROCESSORS_DIR = os.path.join(HERE, "processors")
+# Directory of cost-model JSON files, one per "processor" -- e.g.
+# processors/ARMCortexM4F.json, processors/ATmega328.json. Every *.json
+# file directly inside this directory (non-recursive) is treated as its
+# own processor, AND -- this is the important part -- the C source is now
+# actually cross-compiled separately for each one (see processors.py for
+# the compiler/arch-flags/assembly-dialect registry), not just re-priced
+# from a single host-gcc compilation. A processor's *.json basename must
+# exactly match one of the fixed entries in processors.PROCESSOR_CONFIGS;
+# this pipeline intentionally does not support adding a new processor by
+# just dropping in a JSON file, since compiling and parsing its assembly
+# also needs a matching cross-compiler + dialect entry in processors.py.
+# Results for each processor are saved into their own subfolder under
+# STATS_OUT_DIR/results/<processor_name>/, and a final comparison (CSV +
+# bar charts of BCET/WCET across all processors) is saved under
+# STATS_OUT_DIR/results/_comparison/.
+#
+# Legacy single-cost-model mode: if PROCESSORS_DIR does not exist or
+# contains no *.json files, the tool falls back to running once using
+# COST_MODEL_PATH below, compiled with the host's plain `gcc` (x86-64
+# dialect) -- this mode is for quick local sanity-checking of the pipeline
+# itself, not for characterizing any of the real embedded targets.
+
+COST_MODEL_PATH = os.path.join(HERE, "cost_model.json")   # fallback single
+                                                            # instruction cost
+                                                            # table, used only
+                                                            # if PROCESSORS_DIR
+                                                            # has no *.json
+                                                            # files in it
 
 FLATTEN = True                        # if True, first fully inline every
                                         # function call reachable from
@@ -155,55 +183,51 @@ def format_path(g, path, cost_field):
     return " -> ".join(parts)
 
 
-def main():
-    c_file = C_FILE
-    func_name = FUNC_NAME
-    opt_level = OPT_LEVEL
-    cost_model_path = COST_MODEL_PATH
-    loop_bounds_path = LOOP_BOUNDS_PATH
-    keep_asm = KEEP_ASM
-    show_asm_blocks = SHOW_ASM_BLOCKS
+def discover_processors(processors_dir, fallback_cost_model_path):
+    """Return a list of (processor_name, cost_model_path) pairs. Every
+    *.json file directly inside processors_dir counts as one processor,
+    named after its filename (without extension), sorted alphabetically.
+    Falls back to a single ("default", fallback_cost_model_path) entry
+    (compiled with the host's plain gcc, x86-64 dialect) if processors_dir
+    doesn't exist or has no *.json files in it.
 
-    if FLATTEN:
-        flat_path = FLATTEN_OUT or (os.path.splitext(c_file)[0] + ".flat.c")
-        _, loop_infos = flatten_c_file(c_file, flat_path, entry=func_name)
-        print(f"Flattened '{c_file}' -> '{flat_path}' (fully inlined; loops left intact)")
-        c_file = flat_path
-    else:
-        annotated_path = os.path.splitext(c_file)[0] + ".annotated.c"
-        _, loop_infos = annotate_only(c_file, annotated_path, entry=func_name)
-        c_file = annotated_path
+    Every discovered processor name is checked against
+    processors.PROCESSOR_CONFIGS up front -- so a typo'd or genuinely new
+    <name>.json fails immediately with a clear message, rather than
+    quietly compiling with the wrong (or a fallback) toolchain later."""
+    if os.path.isdir(processors_dir):
+        paths = sorted(
+            os.path.join(processors_dir, fn)
+            for fn in os.listdir(processors_dir)
+            if fn.endswith(".json")
+        )
+        if paths:
+            result = [(os.path.splitext(os.path.basename(p))[0], p) for p in paths]
+            unknown = [name for name, _ in result if name not in PROCESSOR_CONFIGS]
+            if unknown:
+                raise KeyError(
+                    f"Found cost-model JSON file(s) for processor(s) "
+                    f"{unknown} in '{processors_dir}', but there's no "
+                    f"matching compiler/dialect entry in "
+                    f"processors.PROCESSOR_CONFIGS for them. This pipeline "
+                    f"only cross-compiles for a fixed, known set of "
+                    f"targets: {sorted(PROCESSOR_CONFIGS)}. Add an entry "
+                    f"to PROCESSOR_CONFIGS in processors.py first if this "
+                    f"is really a new target you want to support.")
+            return result
+    print(f"No *.json files found in '{processors_dir}'; "
+          f"falling back to single cost model '{fallback_cost_model_path}' "
+          f"compiled with the host's gcc (x86-64) -- not a real embedded "
+          f"target, just a sanity-check mode.")
+    return [("default", fallback_cost_model_path)]
 
-    n_resolved = sum(1 for li in loop_infos.values() if li.resolved)
-    print(f"Found {len(loop_infos)} loop(s) in the C source; "
-          f"{n_resolved} statically resolved from the source, "
-          f"{len(loop_infos) - n_resolved} need a human-supplied bound.")
 
-    asm_path, asm_text = compile_c_to_asm(c_file, opt_level=opt_level)
-
-    funcs = list_functions(asm_text)
-    if func_name not in funcs:
-        print(f"Function '{func_name}' not found. Functions in this file: {funcs}",
-              file=sys.stderr)
-        sys.exit(1)
-
-    g = parse_function_to_cfg(asm_text, func_name)
-    cost_model = load_cost_model(cost_model_path)
-    annotate_block_costs(g, cost_model)
-
-    if show_asm_blocks:
-        print(f"=== Basic blocks for {func_name} ({opt_level}) ===")
-        for n in sorted(g.nodes):
-            d = g.nodes[n]
-            print(f"block {n} [{d.get('label')}] cost={d['cost']}")
-            for mnem, line in d["insns"]:
-                print(f"    {line}")
-        print()
-
-    entry = 0
-    # Structural loop discovery (back-edges) is compiler-independent and
-    # unchanged; what's new is *identifying* each discovered loop via its
-    # injected source marker instead of gcc's .Lx label.
+def resolve_loop_bounds(g, entry, loop_infos, loop_bounds_path, func_name):
+    """Compiler-independent, cost-model-independent: discover loops via
+    back-edges + source markers and resolve every bound (statically from
+    the C source, or from a human-supplied LOOP_BOUNDS_PATH file). Raises
+    RuntimeError with a human-readable report if any loop's bound is
+    genuinely unresolvable. Returns (loop_map, bounds)."""
     loop_map = label_loops_from_markers(g, entry)  # label -> (header_node, marker_id)
 
     # Bounds auto-filled from static source analysis.
@@ -258,14 +282,80 @@ def main():
             "LOOP_BOUNDS_PATH JSON file mapping the label above to "
             "[min, max]."
         )
-        if not keep_asm:
-            os.remove(asm_path)
         raise RuntimeError("\n".join(lines))
 
-    g, entry = collapse_all_loops(g, entry, bounds)
-    result = analyze_paths(g, entry)
+    return loop_map, bounds
 
-    print(f"=== BCET/WCET estimate for '{func_name}' (compiled with -{opt_level}) ===")
+
+def build_cfg_for_processor(c_file, func_name, opt_level, processor_name):
+    """Cross-compile `c_file` for one specific target and parse the result
+    into a CFG, using that target's own compiler + assembly dialect (see
+    processors.py). Returns (g, entry, asm_path, dialect).
+
+    `processor_name=None` means the legacy single-cost-model fallback mode
+    (no PROCESSORS_DIR / no matching *.json files): compile once with the
+    host's plain `gcc`, x86-64 dialect -- this is a sanity-check mode, not
+    a stand-in for any real embedded target."""
+    if processor_name is None:
+        from processors import DIALECT_X86_64
+        compiler, arch_args, dialect = "gcc", [], DIALECT_X86_64
+        out_suffix = "default"
+    else:
+        cfg = get_processor_config(processor_name)
+        compiler, arch_args, dialect = cfg["compiler"], cfg["arch_args"], cfg["dialect"]
+        out_suffix = processor_name
+
+    asm_path, asm_text = compile_c_to_asm(
+        c_file, opt_level=opt_level, compiler=compiler,
+        extra_gcc_args=arch_args, out_suffix=out_suffix)
+
+    funcs = list_functions(asm_text, dialect=dialect)
+    if func_name not in funcs:
+        raise ValueError(
+            f"Function '{func_name}' not found for processor "
+            f"'{processor_name}'. Functions in this file: {funcs}")
+
+    g = parse_function_to_cfg(asm_text, func_name, dialect=dialect)
+    entry = 0
+    return g, entry, asm_path, dialect
+
+
+def analyze_one_processor(c_file, func_name, opt_level, processor_name,
+                           loop_infos, loop_bounds_path, cost_model_path,
+                           out_dir, show_asm_blocks, keep_asm):
+    """Full per-target pipeline: cross-compile for `processor_name`, parse
+    its own CFG, resolve that CFG's loop bounds against the (shared,
+    compiler-independent) `loop_infos`, price it with `cost_model_path`,
+    collapse loops, and run the DAG path search. Returns the `result`
+    dict from analyze_paths."""
+    g, entry, asm_path, _dialect = build_cfg_for_processor(
+        c_file, func_name, opt_level, processor_name)
+
+    try:
+        _loop_map, bounds = resolve_loop_bounds(
+            g, entry, loop_infos, loop_bounds_path, func_name)
+    except RuntimeError:
+        if not keep_asm:
+            os.remove(asm_path)
+        raise
+
+    cost_model = load_cost_model(cost_model_path)
+    annotate_block_costs(g, cost_model)
+
+    if show_asm_blocks:
+        print(f"=== Basic blocks for {func_name} ({processor_name}, -{opt_level}) ===")
+        for n in sorted(g.nodes):
+            d = g.nodes[n]
+            print(f"block {n} [{d.get('label')}] cost={d['cost']}")
+            for mnem, line in d["insns"]:
+                print(f"    {line}")
+        print()
+
+    g, collapsed_entry = collapse_all_loops(g, entry, bounds)
+    result = analyze_paths(g, collapsed_entry)
+
+    print(f"=== BCET/WCET estimate for '{func_name}' on {processor_name} "
+          f"(compiled with -{opt_level}) ===")
     print(f"Best-case  (BCET): {result['best_cycles']} cycles")
     print(f"Worst-case (WCET): {result['worst_cycles']} cycles")
     print()
@@ -275,10 +365,67 @@ def main():
     print("  " + format_path(g, result["worst_path"], "cost_worst"))
 
     if SHOW_STATS:
-        show_stats(g, result, cost_model, func_name=func_name, out_dir=STATS_OUT_DIR)
+        show_stats(g, result, cost_model, func_name=func_name, out_dir=out_dir)
 
     if not keep_asm:
         os.remove(asm_path)
+
+    return result
+
+
+def main():
+    c_file = C_FILE
+    func_name = FUNC_NAME
+    opt_level = OPT_LEVEL
+    loop_bounds_path = LOOP_BOUNDS_PATH
+    keep_asm = KEEP_ASM
+    show_asm_blocks = SHOW_ASM_BLOCKS
+
+    if FLATTEN:
+        flat_path = FLATTEN_OUT or (os.path.splitext(c_file)[0] + ".flat.c")
+        _, loop_infos = flatten_c_file(c_file, flat_path, entry=func_name)
+        print(f"Flattened '{c_file}' -> '{flat_path}' (fully inlined; loops left intact)")
+        c_file = flat_path
+    else:
+        annotated_path = os.path.splitext(c_file)[0] + ".annotated.c"
+        _, loop_infos = annotate_only(c_file, annotated_path, entry=func_name)
+        c_file = annotated_path
+
+    n_resolved = sum(1 for li in loop_infos.values() if li.resolved)
+    print(f"Found {len(loop_infos)} loop(s) in the C source; "
+          f"{n_resolved} statically resolved from the source, "
+          f"{len(loop_infos) - n_resolved} need a human-supplied bound.")
+
+    # NOTE: compilation, CFG parsing, and loop-bound resolution now all
+    # happen ONCE PER PROCESSOR, inside the loop below -- each target has
+    # its own cross-compiler and its own compiled assembly (see
+    # processors.py), so there is no single shared CFG to reuse across
+    # targets any more. `loop_infos` (the AST-level loop info) is still
+    # computed once above, since it comes from the C source itself and
+    # doesn't depend on which compiler eventually consumes it.
+    processors = discover_processors(PROCESSORS_DIR, COST_MODEL_PATH)
+    proc_names = [name for name, _ in processors] or ["default"]
+    print(f"\nRunning pipeline for {len(processors)} processor(s): "
+          f"{', '.join(proc_names)}\n")
+
+    results_root = os.path.join(STATS_OUT_DIR, "results")
+    summaries = {}
+    for name, cost_model_path in processors:
+        # "default" only ever comes from discover_processors' legacy
+        # fallback (no PROCESSORS_DIR / no *.json files); every other name
+        # is one of the fixed, registered targets in processors.py.
+        processor_name = None if name == "default" else name
+        print(f"\n{'=' * 70}\nProcessor: {name}  (cost model: {cost_model_path})\n{'=' * 70}")
+        proc_out_dir = os.path.join(results_root, name)
+        result = analyze_one_processor(
+            c_file, func_name, opt_level, processor_name,
+            loop_infos, loop_bounds_path, cost_model_path,
+            proc_out_dir, show_asm_blocks, keep_asm)
+        summaries[name] = result
+
+    if len(summaries) > 1:
+        compare_out_dir = os.path.join(results_root, "_comparison")
+        compare_processors(summaries, func_name=func_name, out_dir=compare_out_dir)
 
 
 if __name__ == "__main__":
