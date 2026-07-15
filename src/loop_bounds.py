@@ -37,6 +37,7 @@ function body.
 """
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
 
@@ -273,9 +274,21 @@ def _collect_known_consts(nodes):
         locals), and
       - enum enumerators (`enum { A, B, C=5, D };`), including gaps left
         by an explicit value and implicit +1 continuation afterwards.
+      - plain (non-`const`-qualified) locals that are initialized with a
+        foldable expression and never written to again anywhere else in
+        the scanned nodes. This is deliberately a bit more permissive
+        than the `const`-qualified case above, but it's what a callee's
+        *parameter* turns into after function-call inlining: `void
+        f(int g) {...}` called as `f(4)` becomes, post-inlining, a local
+        `int g_123 = 4;` that's never reassigned -- not textually
+        `const`, but a compile-time constant all the same. Anything
+        that's written to more than once (a real loop counter, an
+        accumulator, ...) is excluded by the write-count check, so this
+        can't accidentally fold away a genuine variable.
 
-    Returns {name: int}. Runs two passes so a constant that references an
-    earlier constant (`const int M = N + 1;`) resolves too, regardless of
+    Returns {name: int}. Runs multiple passes so a constant that
+    references an earlier constant (`const int M = N + 1;`, or the
+    inlined-parameter equivalent) resolves too, regardless of
     declaration order within a single pass."""
     consts = {}
 
@@ -303,6 +316,47 @@ def _collect_known_consts(nodes):
     for _ in range(2):
         for n in nodes:
             walker.visit(n)
+
+    # Second heuristic: single-assignment plain locals (see docstring).
+    write_counts = Counter()
+    candidate_init = {}
+
+    class WriteCounter(c_ast.NodeVisitor):
+        def visit_Decl(self, node):
+            if node.name and node.init is not None:
+                write_counts[node.name] += 1
+                if not _is_const_decl(node):
+                    candidate_init[node.name] = node.init
+            self.generic_visit(node)
+
+        def visit_Assignment(self, node):
+            name = _var_name(node.lvalue)
+            if name is not None:
+                write_counts[name] += 1
+            self.generic_visit(node)
+
+        def visit_UnaryOp(self, node):
+            if node.op in ("p++", "++", "p--", "--"):
+                name = _var_name(node.expr)
+                if name is not None:
+                    write_counts[name] += 1
+            self.generic_visit(node)
+
+    wc = WriteCounter()
+    for n in nodes:
+        wc.visit(n)
+
+    changed = True
+    while changed:
+        changed = False
+        for name, init in candidate_init.items():
+            if name in consts or write_counts[name] != 1:
+                continue
+            val = _eval_const(init, consts)
+            if val is not None:
+                consts[name] = val
+                changed = True
+
     return consts
 
 
@@ -480,8 +534,12 @@ def _infer_for_bound(node, consts=None, var_bounds=None):
     consts = consts or {}
     var_bounds = var_bounds or {}
 
-    init_items = (node.init.exprs if isinstance(node.init, c_ast.ExprList)
-                  else [node.init])
+    if isinstance(node.init, c_ast.ExprList):
+        init_items = node.init.exprs
+    elif isinstance(node.init, c_ast.DeclList):
+        init_items = node.init.decls
+    else:
+        init_items = [node.init]
     next_items = (node.next.exprs if isinstance(node.next, c_ast.ExprList)
                   else [node.next])
 
@@ -558,7 +616,8 @@ def annotate_loops(entry_funcdef, filename="<source>", ast_root=None):
     infos = {}
     counter = [0]
 
-    scan_nodes = list(ast_root.ext) if ast_root is not None else []
+    scan_nodes = ([ext for ext in ast_root.ext if ext is not entry_funcdef]
+                  if ast_root is not None else [])
     scan_nodes.append(entry_funcdef)
     consts = _collect_known_consts(scan_nodes)
 
