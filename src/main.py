@@ -42,7 +42,7 @@ OPT_LEVEL = "O0"                       # gcc optimization level: O0/O1/O2/O3
 
 COST_MODEL_PATH = os.path.join(HERE, "cost_model.json")   # instruction cost table
 
-FLATTEN = False                        # if True, first fully inline every
+FLATTEN = True                        # if True, first fully inline every
                                         # function call and fully unroll every
                                         # constant-bound for-loop in C_FILE
                                         # into a single function, and analyze
@@ -188,3 +188,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+    #Do I actually need to flatten stuff to get the correct results?
+    #If not,t ake all of that stuff out

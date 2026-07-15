@@ -38,22 +38,16 @@ import os
 # --------------------------------------------------------------------------
 
 def parse_c(path):
-    """Parse a C file into an AST. Runs it through gcc -E with pycparser's
-    bundled fake libc headers first (so #include'd standard headers don't
-    choke the parser); falls back to parsing the raw text directly if that
-    fails (e.g. the file has no includes at all)."""
-    try:
-        fake_libc = os.path.join(os.path.dirname(c_parser.__file__), "..",
-                                  "utils", "fake_libc_include")
-        fake_libc = os.path.abspath(fake_libc)
-        cpp_args = ["-E"]
-        if os.path.isdir(fake_libc):
-            cpp_args.append(f"-I{fake_libc}")
-        return parse_file(path, use_cpp=True, cpp_path="gcc", cpp_args=cpp_args)
-    except Exception:
-        with open(path) as f:
-            src = f.read()
-        return c_parser.CParser().parse(src, filename=path)
+    fake_libc = os.path.abspath(os.path.join(
+        os.path.dirname(__file__), "..", "fake_libc_include"))
+    cpp_args = ["-E", "-nostdinc"]
+    if os.path.isdir(fake_libc):
+        cpp_args.append(f"-I{fake_libc}")
+    else:
+        raise RuntimeError(
+            f"fake_libc_include not found at {fake_libc} -- "
+            "download it from https://github.com/eliben/pycparser/tree/main/utils/fake_libc_include")
+    return parse_file(path, use_cpp=True, cpp_path="gcc", cpp_args=cpp_args)
 
 
 # --------------------------------------------------------------------------
