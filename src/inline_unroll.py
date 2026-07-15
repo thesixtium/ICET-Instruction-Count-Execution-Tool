@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 """
-inline_unroll.py -- fully inline all function calls and fully unroll all
-constant-bound `for` loops in a C file, collapsing everything into ONE
-function.
+inline_unroll.py -- fully inline all function calls in a C file, collapsing
+everything into ONE function. Real control flow (for/while/do-while loops,
+if/else, etc.) is left completely alone -- this pass only ever eliminates
+FuncCall nodes, it never eliminates a `for`/`while`/`do` loop. Loops are
+expected to survive into the compiled assembly with real back-edges, which
+is what loops.py's loop-collapsing pass (bounds-based, not unrolling) is
+for.
 
 This is a best-effort SOURCE-TO-SOURCE transform aimed at the common
 "flat numeric kernel" style of C (the kind wcet.py/main.py analyzes), not
 a general-purpose compiler pass. It handles:
 
-    - `for (TYPE i = LO; i < HI; i++)`  (also `<=`, and `i += STEP`)
-      where LO/HI/STEP are compile-time integer constants.
     - calls to ordinary functions defined in the same file (no recursion,
       no function pointers, no varargs).
 
-It deliberately does NOT try to handle: while/do-while loops, recursive
-functions, non-constant loop bounds, or functions with multiple
-mid-body returns inside deeply nested control flow that themselves
-contain further un-inlined calls in the return expression (rare in
-practice, but possible in adversarial input).
+It deliberately does NOT try to handle: recursive functions, or functions
+with multiple mid-body returns inside deeply nested control flow that
+themselves contain further un-inlined calls in the return expression
+(rare in practice, but possible in adversarial input).
+
+Note: the module/function names ("inline_unroll.py", "flatten_c_file")
+are kept for backwards compatibility with main.py and existing tests,
+even though this file no longer unrolls anything.
 
 Requires:
     pip install pycparser --break-system-packages
@@ -174,6 +179,10 @@ def _return_replacement(ret_node, result_var, end_label):
 # --------------------------------------------------------------------------
 # Pass 0: braceify -- wrap bare if/for/while single-statement bodies in {}
 # so later passes only ever have to deal with Compound blocks / lists.
+# This matters even without loop-unrolling: a real `for (...) stmt;` with
+# a single bare statement body still needs a Compound wrapper so the
+# inliner's "stop at Compound boundary" scoping logic (see
+# _find_call_shallow below) has a well-defined scope to work within.
 # --------------------------------------------------------------------------
 
 def _braceify(node):
@@ -204,109 +213,7 @@ def _braceify(node):
 
 
 # --------------------------------------------------------------------------
-# Pass 1: loop unrolling
-# --------------------------------------------------------------------------
-
-class LoopUnroller(c_ast.NodeVisitor):
-    """Fully unrolls `for` loops with a compile-time-constant trip count."""
-
-    def __init__(self):
-        self.changed = False
-
-    def _const_int(self, node):
-        if isinstance(node, c_ast.Constant) and node.type in ("int", "long", "unsigned int"):
-            try:
-                return int(node.value.rstrip("uUlL"))
-            except ValueError:
-                return None
-        if isinstance(node, c_ast.UnaryOp) and node.op == "-":
-            v = self._const_int(node.expr)
-            return None if v is None else -v
-        return None
-
-    def _try_unroll(self, node):
-        if not isinstance(node, c_ast.For):
-            return None
-        if node.init is None or node.cond is None or node.next is None:
-            return None
-
-        decl_stub = None
-        if isinstance(node.init, c_ast.DeclList) and len(node.init.decls) == 1:
-            decl = node.init.decls[0]
-            var_name = decl.name
-            lo = self._const_int(decl.init)
-            decl_stub = copy.deepcopy(decl)
-            decl_stub.init = None
-        elif isinstance(node.init, c_ast.Assignment):
-            var_name = node.init.lvalue.name
-            lo = self._const_int(node.init.rvalue)
-        else:
-            return None
-        if lo is None:
-            return None
-
-        cond = node.cond
-        if not (isinstance(cond, c_ast.BinaryOp) and isinstance(cond.left, c_ast.ID)
-                and cond.left.name == var_name and cond.op in ("<", "<=")):
-            return None
-        hi = self._const_int(cond.right)
-        if hi is None:
-            return None
-        limit = hi + 1 if cond.op == "<=" else hi
-
-        step = None
-        nxt = node.next
-        if isinstance(nxt, c_ast.UnaryOp) and nxt.op in ("p++", "++"):
-            step = 1
-        elif isinstance(nxt, c_ast.Assignment) and nxt.op == "+=":
-            step = self._const_int(nxt.rvalue)
-        if not step or step <= 0:
-            return None
-
-        values = list(range(lo, limit, step))
-        print(f"[DEBUG] _try_unroll: var={var_name} lo={lo} limit={limit} step={step} trip_count={len(values)}", flush=True)
-        if len(values) > 200000:
-            print(f"[DEBUG] _try_unroll: refusing absurdly large unroll ({len(values)} > 200000)", flush=True)
-            return None  # refuse absurdly large unrolls
-
-        body = node.stmt
-        body_items = (body.block_items or []) if isinstance(body, c_ast.Compound) else [body]
-
-        items = []
-        if decl_stub is not None:
-            items.append(decl_stub)
-        for v in values:
-            items.append(c_ast.Assignment(op="=", lvalue=c_ast.ID(name=var_name),
-                                           rvalue=c_ast.Constant(type="int", value=str(v))))
-            items.extend(copy.deepcopy(item) for item in body_items)
-        return c_ast.Compound(block_items=items)
-
-    def visit_Compound(self, node):
-        if node.block_items:
-            new_items = []
-            for item in node.block_items:
-                unrolled = self._try_unroll(item)
-                if unrolled is not None:
-                    self.changed = True
-                    new_items.append(unrolled)
-                else:
-                    new_items.append(item)
-            node.block_items = new_items
-        self.generic_visit(node)
-
-
-def unroll_all_loops(node, rounds=6):
-    for i in range(rounds):
-        print(f"[DEBUG] unroll_all_loops: round {i+1}/{rounds} starting", flush=True)
-        unroller = LoopUnroller()
-        unroller.visit(node)
-        print(f"[DEBUG] unroll_all_loops: round {i+1}/{rounds} done, changed={unroller.changed}", flush=True)
-        if not unroller.changed:
-            break
-
-
-# --------------------------------------------------------------------------
-# Pass 2: function inlining
+# Function inlining
 # --------------------------------------------------------------------------
 
 class _Names(c_ast.NodeVisitor):
@@ -342,7 +249,13 @@ def _find_call_shallow(node, funcdefs, call_stack):
     place, when the Walker recurses into them. If we didn't stop at that
     boundary here, a call several blocks deep would get spliced out and its
     inlined body hoisted up above the block it actually lives in, outside
-    the scope of any locals (e.g. a loop counter) it depends on."""
+    the scope of any locals (e.g. a loop counter) it depends on.
+
+    This boundary is exactly what makes it safe to leave real for/while
+    loops in place: a call inside a loop body is inlined *inside* that
+    loop body (once, in the source), and the loop itself -- and its
+    back-edge in the compiled assembly -- is left completely untouched.
+    """
     if isinstance(node, c_ast.Compound):
         return None
     if isinstance(node, c_ast.FuncCall) and isinstance(node.name, c_ast.ID) \
@@ -408,6 +321,11 @@ def _expand_stmt(stmt, funcdefs, call_stack, fresh):
 
 
 def inline_all_calls(root, funcdefs, fresh, call_stack):
+    """Inline every inlinable call reachable from `root`, recursing into
+    nested Compounds (loop bodies, if/else arms, ...) in place so real
+    loops are never disturbed. Returns True if anything was inlined."""
+    changed = [False]
+
     class Walker(c_ast.NodeVisitor):
         def visit_Compound(self, n):
             if n.block_items:
@@ -418,11 +336,13 @@ def inline_all_calls(root, funcdefs, fresh, call_stack):
                     if expanded is not None:
                         print(f"[DEBUG] inline_all_calls: expanded a stmt into {len(expanded)} items", flush=True)
                         new_items.extend(expanded)
+                        changed[0] = True
                     else:
                         new_items.append(stmt)
                 n.block_items = new_items
             self.generic_visit(n)
     Walker().visit(root)
+    return changed[0]
 
 
 # --------------------------------------------------------------------------
@@ -430,6 +350,13 @@ def inline_all_calls(root, funcdefs, fresh, call_stack):
 # --------------------------------------------------------------------------
 
 def flatten_c_file(in_path, out_path, entry="main", rounds=6):
+    """Inline every function call reachable from `entry` (repeating until
+    a fixed point, in case inlining one call exposes another -- e.g. a
+    call nested inside the body of a function that itself just got
+    inlined). Loops are left completely alone: any `for`/`while`/`do`
+    loop in the input survives verbatim (aside from calls inside its body
+    being inlined) in the output.
+    """
     ast = parse_c(in_path)
 
     funcdefs = {ext.decl.name: ext for ext in ast.ext if isinstance(ext, c_ast.FuncDef)}
@@ -449,14 +376,11 @@ def flatten_c_file(in_path, out_path, entry="main", rounds=6):
 
     entry_def = funcdefs[entry]
     for r in range(rounds):
-        print(f"[DEBUG] flatten_c_file: driver round {r+1}/{rounds} -- unroll_all_loops start", flush=True)
-        unroll_all_loops(entry_def.body)
         print(f"[DEBUG] flatten_c_file: driver round {r+1}/{rounds} -- inline_all_calls start", flush=True)
-        inline_all_calls(entry_def.body, funcdefs, fresh, call_stack={entry})
-        print(f"[DEBUG] flatten_c_file: driver round {r+1}/{rounds} -- done", flush=True)
-    print("[DEBUG] flatten_c_file: final unroll_all_loops pass starting", flush=True)
-    unroll_all_loops(entry_def.body)  # one more pass in case inlining exposed new constant loops
-    print("[DEBUG] flatten_c_file: final unroll_all_loops pass done", flush=True)
+        changed = inline_all_calls(entry_def.body, funcdefs, fresh, call_stack={entry})
+        print(f"[DEBUG] flatten_c_file: driver round {r+1}/{rounds} done, changed={changed}", flush=True)
+        if not changed:
+            break
 
     # keep only the entry function definition (everything else is inlined now)
     ast.ext = [ext for ext in ast.ext if not isinstance(ext, c_ast.FuncDef)]
@@ -475,12 +399,12 @@ def flatten_c_file(in_path, out_path, entry="main", rounds=6):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("input", help="input .c file")
-    ap.add_argument("output", help="output .c file (fully flattened)")
-    ap.add_argument("--entry", default="main", help="function to flatten (default: main)")
-    ap.add_argument("--rounds", type=int, default=6, help="max unroll/inline rounds")
+    ap.add_argument("output", help="output .c file (fully inlined)")
+    ap.add_argument("--entry", default="main", help="function to inline into (default: main)")
+    ap.add_argument("--rounds", type=int, default=6, help="max inline rounds")
     args = ap.parse_args()
     flatten_c_file(args.input, args.output, entry=args.entry, rounds=args.rounds)
-    print(f"Wrote flattened '{args.entry}' to {args.output}")
+    print(f"Wrote inlined '{args.entry}' to {args.output}")
 
 
 if __name__ == "__main__":
