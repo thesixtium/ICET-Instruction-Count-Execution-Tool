@@ -28,6 +28,7 @@ from collections import Counter
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.ticker import ScalarFormatter
 
 from costmodel import instruction_cost
 
@@ -205,30 +206,315 @@ def write_insn_counts_csv(best_insns, worst_insns, cost_model, func_name="functi
     return path
 
 
+def _processor_physical_metrics(s):
+    """Convert one processor's raw cycle counts into real, ISA-independent
+    physical units using its clock frequency (freq_mhz) and active-mode
+    wattage -- both carried on the summary dict by main.py, straight from
+    that processor's cost-model JSON.
+
+    Raw cycle counts are NOT a fair basis for comparing processors with
+    different instruction sets: a "cycle" means a different amount of
+    silicon work and a different amount of wall-clock time on an 8-bit AVR
+    at 16MHz than it does on a dual-issue Cortex-M7 at 216MHz. Converting
+    to seconds and joules removes both confounds -- what's left is the
+    actual thing that matters: how long the entry function takes to run,
+    and how much energy it burns doing it.
+
+    Returns a dict with:
+      freq_hz                         -- clock frequency, Hz
+      bcet_time_s / wcet_time_s       -- entry-function runtime, seconds
+      bcet_energy_j / wcet_energy_j   -- energy for one call, joules
+                                          (= wattage * time)
+      bcet_step_hz / wcet_step_hz     -- max sustainable call rate, Hz
+                                          (= 1 / time)
+    Missing freq_mhz/wattage (e.g. legacy "default" x86 sanity-check mode,
+    which has no associated silicon) yield None for every derived field.
+    """
+    freq_mhz = s.get("freq_mhz")
+    wattage = s.get("wattage")
+    if not freq_mhz or wattage is None:
+        return dict(freq_hz=None,
+                    bcet_time_s=None, wcet_time_s=None,
+                    bcet_energy_j=None, wcet_energy_j=None,
+                    bcet_step_hz=None, wcet_step_hz=None)
+
+    freq_hz = freq_mhz * 1e6
+    b_cycles, w_cycles = s["best_cycles"], s["worst_cycles"]
+    b_time = b_cycles / freq_hz
+    w_time = w_cycles / freq_hz
+    return dict(
+        freq_hz=freq_hz,
+        bcet_time_s=b_time, wcet_time_s=w_time,
+        bcet_energy_j=wattage * b_time, wcet_energy_j=wattage * w_time,
+        bcet_step_hz=(1.0 / b_time) if b_time else None,
+        wcet_step_hz=(1.0 / w_time) if w_time else None,
+    )
+
+
 def write_processor_comparison_csv(summaries, func_name="function", out_dir="."):
-    """Write one CSV comparing every processor: bcet_cycles, wcet_cycles,
-    and wcet/bcet ratio, sorted fastest (lowest WCET) to slowest."""
+    """Write one CSV comparing every processor: raw cycle counts AND their
+    real-unit equivalents (seconds, joules, max sustainable call rate),
+    sorted fastest (highest worst-case step frequency) to slowest. The
+    real-unit columns are what actually supports comparing processors that
+    don't share an instruction set -- see _processor_physical_metrics."""
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"{func_name}_processor_comparison.csv")
-    rows = sorted(summaries.items(), key=lambda kv: kv[1]["worst_cycles"])
+    metrics = {name: _processor_physical_metrics(s) for name, s in summaries.items()}
+
+    def sort_key(kv):
+        name, s = kv
+        step_hz = metrics[name]["wcet_step_hz"]
+        # Processors with no freq/wattage (legacy sanity-check mode) sort
+        # last, ranked amongst themselves by raw WCET cycles.
+        return (step_hz is None, -(step_hz or 0), s["worst_cycles"])
+
+    rows = sorted(summaries.items(), key=sort_key)
     with open(path, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["processor", "bcet_cycles", "wcet_cycles", "wcet_bcet_ratio"])
+        writer.writerow([
+            "processor", "freq_mhz", "wattage_w",
+            "bcet_cycles", "wcet_cycles", "wcet_bcet_ratio",
+            "bcet_time_s", "wcet_time_s",
+            "bcet_energy_j", "wcet_energy_j",
+            "bcet_max_step_hz", "wcet_max_step_hz",
+        ])
         for name, s in rows:
             b, w = s["best_cycles"], s["worst_cycles"]
             ratio = (w / b) if b else float("nan")
-            writer.writerow([name, b, w, f"{ratio:.3f}"])
+            m = metrics[name]
+            writer.writerow([
+                name, s.get("freq_mhz"), s.get("wattage"),
+                b, w, f"{ratio:.3f}",
+                m["bcet_time_s"], m["wcet_time_s"],
+                m["bcet_energy_j"], m["wcet_energy_j"],
+                m["bcet_step_hz"], m["wcet_step_hz"],
+            ])
     return path
+
+
+def _place_nonoverlapping_labels(fig, ax, xs, ys, labels, color, fontsize=9):
+    """Annotate each (x, y) point with its label, picking an offset that
+    avoids overlapping any previously-placed label and stays inside the
+    axes' own drawing area -- so nothing gets clipped off the edge of the
+    figure. Pure matplotlib, no external dependency (no adjustText etc).
+
+    `color` may be a single color (applied to every label) or a list the
+    same length as `labels` (one color per point) -- the latter is what
+    lets a combined best+worst chart color each label to match its point.
+
+    Candidate offsets are tried in an order biased by each point's
+    position within the data range: a point near the right edge prefers
+    offsets that go left, a point near the top prefers offsets that go
+    down, and so on -- so the common case (a point near a corner) tends
+    to need only its first or second candidate rather than falling back
+    to brute-force search every time.
+    """
+    fig.canvas.draw()  # need a renderer before any get_window_extent() call
+    renderer = fig.canvas.get_renderer()
+    ax_bbox = ax.get_window_extent(renderer=renderer)
+
+    colors = color if isinstance(color, (list, tuple)) else [color] * len(labels)
+
+    x_lo, x_hi = ax.get_xlim()
+    y_lo, y_hi = ax.get_ylim()
+
+    base_offsets = [(10, 8), (10, -14), (-10, 8), (-10, -14),
+                    (10, 22), (10, -28), (-10, 22), (-10, -28),
+                    (28, 8), (-28, 8), (28, -14), (-28, -14)]
+
+    placed_bboxes = []
+    for x, y, label, color in zip(xs, ys, labels, colors):
+        # Where is this point within the data range? Used to bias which
+        # horizontal/vertical direction we try first.
+        x_frac = (x - x_lo) / (x_hi - x_lo) if x_hi > x_lo else 0.5
+        y_frac = (y - y_lo) / (y_hi - y_lo) if y_hi > y_lo else 0.5
+        prefer_left = x_frac > 0.6
+        prefer_down = y_frac > 0.6
+
+        def _score(off):
+            dx, dy = off
+            s = 0
+            if prefer_left and dx > 0:
+                s += 1
+            if prefer_down and dy > 0:
+                s += 1
+            return s
+
+        candidates = sorted(base_offsets, key=_score)
+
+        chosen_ann = None
+        for dx, dy in candidates:
+            ha = "right" if dx < 0 else "left"
+            ann = ax.annotate(label, (x, y), textcoords="offset points",
+                               xytext=(dx, dy), ha=ha, va="bottom",
+                               fontsize=fontsize, color=color, fontweight="bold")
+            fig.canvas.draw()
+            bbox = ann.get_window_extent(renderer=renderer)
+            inside = (bbox.x0 >= ax_bbox.x0 and bbox.x1 <= ax_bbox.x1 and
+                      bbox.y0 >= ax_bbox.y0 and bbox.y1 <= ax_bbox.y1)
+            overlaps = any(bbox.overlaps(pb) for pb in placed_bboxes)
+            if inside and not overlaps:
+                chosen_ann = ann
+                break
+            ann.remove()
+
+        if chosen_ann is None:
+            # Nothing avoided both overlap and clipping -- fall back to the
+            # first candidate but nudge it back inside the axes rather than
+            # leaving it hanging off the edge.
+            dx, dy = candidates[0]
+            ha = "right" if dx < 0 else "left"
+            ann = ax.annotate(label, (x, y), textcoords="offset points",
+                               xytext=(dx, dy), ha=ha, va="bottom",
+                               fontsize=fontsize, color=color, fontweight="bold")
+            fig.canvas.draw()
+            bbox = ann.get_window_extent(renderer=renderer)
+            shift_x = shift_y = 0
+            if bbox.x1 > ax_bbox.x1:
+                shift_x = ax_bbox.x1 - bbox.x1
+            if bbox.x0 < ax_bbox.x0:
+                shift_x = ax_bbox.x0 - bbox.x0
+            if bbox.y1 > ax_bbox.y1:
+                shift_y = ax_bbox.y1 - bbox.y1
+            if bbox.y0 < ax_bbox.y0:
+                shift_y = ax_bbox.y0 - bbox.y0
+            if shift_x or shift_y:
+                # convert the pixel shift into an updated offset-points tuple
+                inv = ax.transData.inverted()
+                disp_x, disp_y = ax.transData.transform((x, y))
+                new_disp = (disp_x + dx * fig.dpi / 72 + shift_x,
+                            disp_y + dy * fig.dpi / 72 + shift_y)
+                ann.remove()
+                ann = ax.annotate(label, (x, y), textcoords="offset points",
+                                   xytext=(dx + shift_x * 72 / fig.dpi,
+                                           dy + shift_y * 72 / fig.dpi),
+                                   ha=ha, va="bottom", fontsize=fontsize,
+                                   color=color, fontweight="bold")
+                fig.canvas.draw()
+                bbox = ann.get_window_extent(renderer=renderer)
+            chosen_ann = ann
+
+        placed_bboxes.append(bbox)
+
+
+def _ranked_bar_chart(ax, ordered_names, vals, ylabel, title, color, value_fmt="{:.3g}"):
+    """Single-series ranked bar chart (one bar per processor, already in
+    the caller's chosen order), annotated with each bar's value. Used for
+    the best-only and worst-only variants of the time/energy charts."""
+    x = range(len(ordered_names))
+    bars = ax.bar(list(x), vals, color=color)
+    ax.set_yscale("log")
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(ordered_names, rotation=45, ha="right")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    for rect, v in zip(bars, vals):
+        ax.text(rect.get_x() + rect.get_width() / 2, rect.get_height(),
+                 value_fmt.format(v), ha="center", va="bottom", fontsize=8)
+
+
+def _performance_vs_energy_scatter(out_path, series, title):
+    """Plot one performance-vs-energy chart. `series` is a list of dicts,
+    each `{"names": [...], "xs": [...], "ys": [...], "color": "#...",
+    "suffix": "...", "legend": "..." or None}`.
+
+    One dict -> a plain best-only or worst-only chart (empty suffix, no
+    legend needed). Two dicts (best and worst) -> both cases plotted
+    together: every processor gets two points, a thin gray line connects
+    a processor's best-case point to its worst-case point so the spread
+    is visible at a glance, and each label gets a " (best)"/" (worst)"
+    suffix plus a matching point color so the two points for the same
+    processor stay distinguishable. Linear axes with plain-decimal tick
+    labels throughout (no scientific notation), and every label is placed
+    to avoid overlapping any other label or spilling outside the axes.
+    """
+    fig, ax = plt.subplots(figsize=(10, 7))
+
+    all_xs = [x for s in series for x in s["xs"]]
+    all_ys = [y for s in series for y in s["ys"]]
+
+    # Connect same-processor best/worst points with a thin line so the
+    # two-series ("both") chart reads as a spread, not just a scatter of
+    # unrelated dots.
+    if len(series) == 2:
+        names_a, names_b = series[0]["names"], series[1]["names"]
+        idx_b = {n: j for j, n in enumerate(names_b)}
+        for i, n in enumerate(names_a):
+            if n in idx_b:
+                j = idx_b[n]
+                ax.plot([series[0]["xs"][i], series[1]["xs"][j]],
+                        [series[0]["ys"][i], series[1]["ys"][j]],
+                        color="#AAAAAA", linewidth=1, zorder=1)
+
+    for s in series:
+        ax.scatter(s["xs"], s["ys"], s=90, color=s["color"], zorder=3,
+                    label=s.get("legend"))
+
+    x_span = max(all_xs) - min(all_xs) if len(all_xs) > 1 else (max(all_xs, default=1) or 1)
+    y_span = max(all_ys) - min(all_ys) if len(all_ys) > 1 else (max(all_ys, default=1) or 1)
+    ax.set_xlim(min(all_xs) - 0.18 * x_span, max(all_xs) + 0.22 * x_span)
+    ax.set_ylim(min(all_ys) - 0.18 * y_span, max(all_ys) + 0.22 * y_span)
+
+    label_xs, label_ys, label_texts, label_colors = [], [], [], []
+    for s in series:
+        for n, x, y in zip(s["names"], s["xs"], s["ys"]):
+            label_texts.append(n + s["suffix"])
+            label_xs.append(x)
+            label_ys.append(y)
+            label_colors.append(s["color"])
+    _place_nonoverlapping_labels(fig, ax, label_xs, label_ys, label_texts, label_colors)
+
+    ax.set_xlabel("Maximum Step Frequency (Hz)")
+    ax.set_ylabel("Energy per Step (J)")
+    ax.set_title(title)
+    ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.6)
+
+    plain_fmt = ScalarFormatter(useOffset=False)
+    plain_fmt.set_scientific(False)
+    ax.xaxis.set_major_formatter(plain_fmt)
+    ax.yaxis.set_major_formatter(plain_fmt)
+
+    if len(series) > 1 and any(s.get("legend") for s in series):
+        ax.legend()
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
 
 
 def compare_processors(summaries, func_name="function", out_dir=".", top_n=20):
     """Given `summaries`: {processor_name -> {"best_cycles", "worst_cycles",
-    "best_insn_counts", "worst_insn_counts"}}, save:
-      0. <func>_processor_comparison.csv   -- bcet/wcet/ratio per processor
-      1. <func>_processor_bcet_vs_wcet.png -- grouped bar, BCET vs WCET per
-         processor (x-axis sorted fastest -> slowest by WCET)
-      2. <func>_processor_wcet_ranked.png  -- single ranked bar of WCET per
-         processor, annotated with cycle counts, fastest -> slowest
+    "best_insn_counts", "worst_insn_counts", "freq_mhz", "wattage"}}, save:
+
+      0. <func>_processor_comparison.csv -- cycles AND their real-unit
+         equivalents (seconds, joules, max sustainable call rate Hz) per
+         processor -- see _processor_physical_metrics for why raw cycles
+         alone aren't a fair cross-ISA comparison.
+
+    Every remaining chart is produced in three variants -- best-case only,
+    worst-case only, and both cases together -- since sometimes you want
+    to see just one bound and sometimes you want the spread between them:
+
+      <func>_processor_time_best.png / _worst.png / _both.png
+         Runtime in microseconds (log scale), one bar per processor.
+         _both.png is the grouped bar (BCET and WCET side by side); the
+         best/worst-only versions are single-series ranked bars.
+      <func>_processor_energy_best.png / _worst.png / _both.png
+         Energy per call in microjoules (log scale), same layout.
+      <func>_processor_performance_vs_energy_best.png / _worst.png / _both.png
+         Scatter of max sustainable call rate (Hz, x-axis) vs energy per
+         call (J, y-axis), linear axes with plain-decimal tick labels.
+         _best.png / _worst.png plot one point per processor (its
+         best-case or worst-case figures respectively); _both.png plots
+         BOTH points for every processor -- twice as many points as the
+         single-case charts -- colored and labeled by case, with a thin
+         line connecting each processor's best-case point to its
+         worst-case point so the spread is visible at a glance.
+
+    Processors missing freq_mhz/wattage (the legacy x86 "default" sanity
+    -check mode, which has no real silicon behind it) are included in the
+    CSV but skipped in every chart below, since there's nothing physical
+    to convert their cycle counts into.
 
     Returns the list of saved file paths (CSV first, then PNGs).
     """
@@ -242,53 +528,158 @@ def compare_processors(summaries, func_name="function", out_dir=".", top_n=20):
     csv_path = write_processor_comparison_csv(summaries, func_name=func_name, out_dir=out_dir)
     saved.append(csv_path)
 
-    ordered_names = sorted(summaries, key=lambda n: summaries[n]["worst_cycles"])
-    best_counter = Counter({n: summaries[n]["best_cycles"] for n in ordered_names})
-    worst_counter = Counter({n: summaries[n]["worst_cycles"] for n in ordered_names})
+    metrics = {name: _processor_physical_metrics(s) for name, s in summaries.items()}
+    # Only processors with a real freq_mhz/wattage can be converted to
+    # actual time/energy -- everything downstream of here is restricted to
+    # those, so the physical-unit charts never silently plot a nonsense
+    # zero/None for the legacy sanity-check target.
+    physical_names = [n for n in summaries if metrics[n]["wcet_step_hz"] is not None]
+    skipped = [n for n in summaries if n not in physical_names]
+    if skipped:
+        print(f"Note: skipping physical-unit charts for {skipped} "
+              f"(no freq_mhz/wattage in their cost model).")
 
-    # 1) grouped bar: BCET vs WCET per processor
-    n_bars = max(1, len(ordered_names))
+    if not physical_names:
+        print("No processor has freq/wattage info -- skipping time/energy/"
+              "scatter charts (only the cycle-count CSV was written).")
+        print("Saved:")
+        for p in saved:
+            print(f"  {p}")
+        return saved
+
+    BEST_COLOR, WORST_COLOR = "#4C72B0", "#C44E52"
+
+    # Two separate orderings: each single-case chart is ranked by its own
+    # metric (fastest -> slowest for that case), while the combined "both"
+    # charts use the worst-case ordering throughout so every processor's
+    # best/worst bars or points line up consistently within that chart.
+    order_by_best = sorted(physical_names, key=lambda n: -metrics[n]["bcet_step_hz"])
+    order_by_worst = sorted(physical_names, key=lambda n: -metrics[n]["wcet_step_hz"])
+    ordered_names = order_by_worst  # kept for the printed summary table below
+
+    # ---- time charts (microseconds) ----------------------------------
+    fig, ax = plt.subplots(figsize=(max(6, 0.8 * len(order_by_best)), 5.5))
+    _ranked_bar_chart(ax, order_by_best,
+                       [metrics[n]["bcet_time_s"] * 1e6 for n in order_by_best],
+                       "Entry-function runtime (\u00b5s, log scale)",
+                       f"{func_name}: best-case runtime across processors", BEST_COLOR,
+                       value_fmt="{:.3g}\u00b5s")
+    fig.tight_layout()
+    p = os.path.join(out_dir, f"{func_name}_processor_time_best.png")
+    fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    fig, ax = plt.subplots(figsize=(max(6, 0.8 * len(order_by_worst)), 5.5))
+    _ranked_bar_chart(ax, order_by_worst,
+                       [metrics[n]["wcet_time_s"] * 1e6 for n in order_by_worst],
+                       "Entry-function runtime (\u00b5s, log scale)",
+                       f"{func_name}: worst-case runtime across processors", WORST_COLOR,
+                       value_fmt="{:.3g}\u00b5s")
+    fig.tight_layout()
+    p = os.path.join(out_dir, f"{func_name}_processor_time_worst.png")
+    fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    n_bars = max(1, len(order_by_worst))
     fig, ax = plt.subplots(figsize=(max(6, 0.8 * n_bars), 5.5))
-    x = range(len(ordered_names))
+    x = range(len(order_by_worst))
     width = 0.38
-    b_vals = [best_counter[n] for n in ordered_names]
-    w_vals = [worst_counter[n] for n in ordered_names]
-    ax.bar([i - width / 2 for i in x], b_vals, width, label="Best case (BCET)", color="#4C72B0")
-    ax.bar([i + width / 2 for i in x], w_vals, width, label="Worst case (WCET)", color="#C44E52")
+    b_us = [metrics[n]["bcet_time_s"] * 1e6 for n in order_by_worst]
+    w_us = [metrics[n]["wcet_time_s"] * 1e6 for n in order_by_worst]
+    ax.bar([i - width / 2 for i in x], b_us, width, label="Best case (BCET)", color=BEST_COLOR)
+    ax.bar([i + width / 2 for i in x], w_us, width, label="Worst case (WCET)", color=WORST_COLOR)
+    ax.set_yscale("log")
     ax.set_xticks(list(x))
-    ax.set_xticklabels(ordered_names, rotation=45, ha="right")
-    ax.set_ylabel("Cycles")
-    ax.set_title(f"{func_name}: BCET vs WCET across processors")
+    ax.set_xticklabels(order_by_worst, rotation=45, ha="right")
+    ax.set_ylabel("Entry-function runtime (\u00b5s, log scale)")
+    ax.set_title(f"{func_name}: runtime across processors (real time, not raw cycles)")
     ax.legend()
     fig.tight_layout()
-    p1 = os.path.join(out_dir, f"{func_name}_processor_bcet_vs_wcet.png")
+    p1 = os.path.join(out_dir, f"{func_name}_processor_time_both.png")
     fig.savefig(p1, dpi=150)
     plt.close(fig)
     saved.append(p1)
 
-    # 2) ranked WCET-only bar, annotated, fastest -> slowest
-    fig, ax = plt.subplots(figsize=(max(6, 0.8 * n_bars), 5.5))
-    bars = ax.bar(list(x), w_vals, color="#C44E52")
-    ax.set_xticks(list(x))
-    ax.set_xticklabels(ordered_names, rotation=45, ha="right")
-    ax.set_ylabel("Worst-case cycles (WCET)")
-    ax.set_title(f"{func_name}: WCET ranked across processors (fastest -> slowest)")
-    for rect, v in zip(bars, w_vals):
-        ax.text(rect.get_x() + rect.get_width() / 2, rect.get_height(),
-                f"{v}", ha="center", va="bottom", fontsize=8)
+    # ---- energy charts (microjoules) ----------------------------------
+    fig, ax = plt.subplots(figsize=(max(6, 0.8 * len(order_by_best)), 5.5))
+    _ranked_bar_chart(ax, order_by_best,
+                       [metrics[n]["bcet_energy_j"] * 1e6 for n in order_by_best],
+                       "Energy per call (\u00b5J, log scale)",
+                       f"{func_name}: best-case energy per call across processors", BEST_COLOR,
+                       value_fmt="{:.3g}\u00b5J")
     fig.tight_layout()
-    p2 = os.path.join(out_dir, f"{func_name}_processor_wcet_ranked.png")
+    p = os.path.join(out_dir, f"{func_name}_processor_energy_best.png")
+    fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    fig, ax = plt.subplots(figsize=(max(6, 0.8 * len(order_by_worst)), 5.5))
+    _ranked_bar_chart(ax, order_by_worst,
+                       [metrics[n]["wcet_energy_j"] * 1e6 for n in order_by_worst],
+                       "Energy per call (\u00b5J, log scale)",
+                       f"{func_name}: worst-case energy per call across processors", WORST_COLOR,
+                       value_fmt="{:.3g}\u00b5J")
+    fig.tight_layout()
+    p = os.path.join(out_dir, f"{func_name}_processor_energy_worst.png")
+    fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    fig, ax = plt.subplots(figsize=(max(6, 0.8 * n_bars), 5.5))
+    b_uj = [metrics[n]["bcet_energy_j"] * 1e6 for n in order_by_worst]
+    w_uj = [metrics[n]["wcet_energy_j"] * 1e6 for n in order_by_worst]
+    ax.bar([i - width / 2 for i in x], b_uj, width, label="Best case (BCET)", color=BEST_COLOR)
+    ax.bar([i + width / 2 for i in x], w_uj, width, label="Worst case (WCET)", color=WORST_COLOR)
+    ax.set_yscale("log")
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(order_by_worst, rotation=45, ha="right")
+    ax.set_ylabel("Energy per call (\u00b5J, log scale)")
+    ax.set_title(f"{func_name}: energy per call across processors")
+    ax.legend()
+    fig.tight_layout()
+    p2 = os.path.join(out_dir, f"{func_name}_processor_energy_both.png")
     fig.savefig(p2, dpi=150)
     plt.close(fig)
     saved.append(p2)
 
+    # ---- performance-vs-energy scatter (best / worst / both) ----------
+    p3_best = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_best.png")
+    _performance_vs_energy_scatter(
+        p3_best,
+        [dict(names=order_by_best,
+              xs=[metrics[n]["bcet_step_hz"] for n in order_by_best],
+              ys=[metrics[n]["bcet_energy_j"] for n in order_by_best],
+              color=BEST_COLOR, suffix="", legend=None)],
+        "Microcontroller Performance vs Energy Consumption (best case)")
+    saved.append(p3_best)
+
+    p3_worst = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_worst.png")
+    _performance_vs_energy_scatter(
+        p3_worst,
+        [dict(names=order_by_worst,
+              xs=[metrics[n]["wcet_step_hz"] for n in order_by_worst],
+              ys=[metrics[n]["wcet_energy_j"] for n in order_by_worst],
+              color=WORST_COLOR, suffix="", legend=None)],
+        "Microcontroller Performance vs Energy Consumption (worst case)")
+    saved.append(p3_worst)
+
+    p3_both = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_both.png")
+    _performance_vs_energy_scatter(
+        p3_both,
+        [dict(names=order_by_worst,
+              xs=[metrics[n]["bcet_step_hz"] for n in order_by_worst],
+              ys=[metrics[n]["bcet_energy_j"] for n in order_by_worst],
+              color=BEST_COLOR, suffix=" (best)", legend="Best case (BCET)"),
+         dict(names=order_by_worst,
+              xs=[metrics[n]["wcet_step_hz"] for n in order_by_worst],
+              ys=[metrics[n]["wcet_energy_j"] for n in order_by_worst],
+              color=WORST_COLOR, suffix=" (worst)", legend="Worst case (WCET)")],
+        "Microcontroller Performance vs Energy Consumption (best & worst case)")
+    saved.append(p3_both)
+
     print(f"\n=== Processor comparison for '{func_name}' ===\n")
     width = max(len(n) for n in ordered_names)
-    print(f"  {'processor':<{width}}  {'BCET':>10}  {'WCET':>10}  {'ratio':>7}")
+    print(f"  {'processor':<{width}}  {'BCET (s)':>12}  {'WCET (s)':>12}  "
+          f"{'BCET (J)':>12}  {'WCET (J)':>12}  {'max Hz':>12}")
     for n in ordered_names:
-        b, w = best_counter[n], worst_counter[n]
-        ratio = (w / b) if b else float("nan")
-        print(f"  {n:<{width}}  {b:>10}  {w:>10}  {ratio:>7.3f}")
+        m = metrics[n]
+        print(f"  {n:<{width}}  {m['bcet_time_s']:>12.3e}  {m['wcet_time_s']:>12.3e}  "
+              f"{m['bcet_energy_j']:>12.3e}  {m['wcet_energy_j']:>12.3e}  "
+              f"{m['wcet_step_hz']:>12.3e}")
     print()
 
     print("Saved:")

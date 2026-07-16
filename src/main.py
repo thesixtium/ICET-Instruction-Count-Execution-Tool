@@ -354,6 +354,19 @@ def analyze_one_processor(c_file, func_name, opt_level, processor_name,
     g, collapsed_entry = collapse_all_loops(g, entry, bounds)
     result = analyze_paths(g, collapsed_entry)
 
+    # Stash this target's physical characteristics (clock frequency in MHz,
+    # active-mode wattage) alongside its cycle counts. Raw cycle counts are
+    # NOT comparable across processors with different instruction sets and
+    # clock speeds -- an AVR cycle at 16MHz and a Cortex-M7 cycle at 216MHz
+    # represent wildly different amounts of wall-clock time, and a single
+    # AVR instruction often does less work per cycle than a dual-issue M7
+    # instruction. Carrying freq_mhz/wattage through lets stats.py convert
+    # every processor's result into real seconds and real joules, which
+    # *are* an apples-to-apples basis for cross-processor comparison
+    # regardless of ISA.
+    result["freq_mhz"] = cost_model.get("freq")
+    result["wattage"] = cost_model.get("wattage")
+
     print(f"=== BCET/WCET estimate for '{func_name}' on {processor_name} "
           f"(compiled with -{opt_level}) ===")
     print(f"Best-case  (BCET): {result['best_cycles']} cycles")

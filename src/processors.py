@@ -233,18 +233,6 @@ PROCESSOR_CONFIGS = {
         apt_hint="gcc-arm-none-eabi",
         dialect=DIALECT_ARM_CLASSIC,
     ),
-    "ATmega328": dict(
-        compiler="avr-gcc",
-        arch_args=["-mmcu=atmega328p"],
-        apt_hint="gcc-avr avr-libc",
-        dialect=DIALECT_AVR,
-    ),
-    "ATmega2560": dict(
-        compiler="avr-gcc",
-        arch_args=["-mmcu=atmega2560"],
-        apt_hint="gcc-avr avr-libc",
-        dialect=DIALECT_AVR,
-    ),
 }
 
 
