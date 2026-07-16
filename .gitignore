@@ -3,3 +3,4 @@
 examples/spiking_eegnet.c
 examples/spiking_eegnet.flat.c
 examples/spiking_eegnet.flat.s
+examples/baseline_eegnet.c
