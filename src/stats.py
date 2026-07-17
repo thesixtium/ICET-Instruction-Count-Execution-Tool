@@ -32,6 +32,12 @@ from matplotlib.ticker import ScalarFormatter
 
 from costmodel import instruction_cost
 
+# Palette used to color individual *models* (as opposed to the fixed
+# best/worst-case colors used everywhere else in this file) in every
+# model-vs-model comparison chart below. Cycles through if there are more
+# than 6 models.
+MODEL_COLORS = ["#4C72B0", "#C44E52", "#55A868", "#8172B2", "#CCB974", "#64B5CD"]
+
 
 def _cycles_by_instruction(insn_counts, cost_model):
     """Counter: mnemonic -> total cycles spent executing that mnemonic."""
@@ -65,6 +71,76 @@ def _grouped_bar_chart(ax, counter_a, label_a, counter_b, label_b, ylabel, title
     ax.bar([i + width / 2 for i in x], b_vals, width, label=label_b, color="#C44E52")
     ax.set_xticks(list(x))
     ax.set_xticklabels(keys, rotation=45, ha="right")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.legend()
+
+
+def _multi_grouped_bar_chart(ax, series, ylabel, title, colors=None, top_n=None):
+    """Generalizes _grouped_bar_chart above from exactly two series
+    (best-vs-worst) to any number of named series -- used to compare
+    instruction mixes across an arbitrary number of *models* rather than
+    just best-vs-worst of a single model.
+
+    `series`: {label -> Counter}. One bar-group per key, one bar per
+    label within each group, keys sorted by combined total (descending).
+    If `top_n` is given and there are more keys than that, only the top
+    `top_n` are shown (same "stay readable no matter how many distinct
+    instructions there are" motivation as _ranked_pareto_chart) and the
+    title notes how many were cut.
+    """
+    keys_all = sorted(
+        set().union(*(set(c) for c in series.values())) if series else set(),
+        key=lambda k: -sum(c.get(k, 0) for c in series.values()))
+    if not keys_all:
+        ax.set_title(title + " (no data)")
+        return
+    keys = keys_all[:top_n] if top_n else keys_all
+    if top_n and len(keys_all) > top_n:
+        title = f"{title} (top {top_n} of {len(keys_all)})"
+
+    labels = list(series.keys())
+    n_series = len(labels)
+    width = 0.8 / max(n_series, 1)
+    x = range(len(keys))
+    palette = colors or MODEL_COLORS
+    for i, label in enumerate(labels):
+        counter = series[label]
+        vals = [counter.get(k, 0) for k in keys]
+        offset = (i - (n_series - 1) / 2) * width
+        ax.bar([xi + offset for xi in x], vals, width, label=label,
+               color=palette[i % len(palette)])
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(keys, rotation=45, ha="right")
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    ax.legend()
+
+
+def _grouped_bar_by_processor(ax, procs, model_values, ylabel, title,
+                               colors=None, value_fmt=None, log_scale=True):
+    """`model_values`: {model_label -> [value per processor, in the same
+    order as `procs`]}. One bar-group per processor, one bar per model --
+    the model-comparison analogue of _ranked_bar_chart, but with model as
+    the grouping dimension instead of a single flat ranking."""
+    labels = list(model_values.keys())
+    n_series = len(labels)
+    width = 0.8 / max(n_series, 1)
+    x = range(len(procs))
+    palette = colors or MODEL_COLORS
+    if log_scale:
+        ax.set_yscale("log")
+    for i, label in enumerate(labels):
+        vals = model_values[label]
+        offset = (i - (n_series - 1) / 2) * width
+        bars = ax.bar([xi + offset for xi in x], vals, width, label=label,
+                       color=palette[i % len(palette)])
+        if value_fmt:
+            for rect, v in zip(bars, vals):
+                ax.text(rect.get_x() + rect.get_width() / 2, rect.get_height(),
+                        value_fmt.format(v), ha="center", va="bottom", fontsize=7)
+    ax.set_xticks(list(x))
+    ax.set_xticklabels(procs, rotation=45, ha="right")
     ax.set_ylabel(ylabel)
     ax.set_title(title)
     ax.legend()
@@ -680,6 +756,323 @@ def compare_processors(summaries, func_name="function", out_dir=".", top_n=20):
         print(f"  {n:<{width}}  {m['bcet_time_s']:>12.3e}  {m['wcet_time_s']:>12.3e}  "
               f"{m['bcet_energy_j']:>12.3e}  {m['wcet_energy_j']:>12.3e}  "
               f"{m['wcet_step_hz']:>12.3e}")
+    print()
+
+    print("Saved:")
+    for p in saved:
+        print(f"  {p}")
+
+    return saved
+
+
+def write_model_comparison_csv(model_summaries, func_name="function", out_dir="."):
+    """Write one CSV with a row per (model, processor) combo: raw cycles
+    plus their real-unit equivalents (seconds, joules, max sustainable
+    call rate) -- the model-comparison analogue of
+    write_processor_comparison_csv."""
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"{func_name}_model_comparison.csv")
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "model", "processor", "freq_mhz", "wattage_w",
+            "bcet_cycles", "wcet_cycles", "wcet_bcet_ratio",
+            "bcet_time_s", "wcet_time_s",
+            "bcet_energy_j", "wcet_energy_j",
+            "bcet_max_step_hz", "wcet_max_step_hz",
+        ])
+        for model, summaries in model_summaries.items():
+            for proc, s in summaries.items():
+                m = _processor_physical_metrics(s)
+                b, w = s["best_cycles"], s["worst_cycles"]
+                ratio = (w / b) if b else float("nan")
+                writer.writerow([
+                    model, proc, s.get("freq_mhz"), s.get("wattage"),
+                    b, w, f"{ratio:.3f}",
+                    m["bcet_time_s"], m["wcet_time_s"],
+                    m["bcet_energy_j"], m["wcet_energy_j"],
+                    m["bcet_step_hz"], m["wcet_step_hz"],
+                ])
+    return path
+
+
+def compare_models(model_summaries, cost_models_by_processor=None,
+                    baseline_label=None, func_name="function", out_dir=".",
+                    top_n=20):
+    """Given `model_summaries`: {model_label -> {processor_name ->
+    summary}} -- one entry per model (e.g. "baseline_eegnet",
+    "snnbaseline_eegnet", "spiking_eegnet"), each itself the same
+    {processor -> summary} shape compare_processors consumes, produced by
+    running the full per-processor pipeline separately on that model's own
+    C file -- save a direct model-vs-model comparison. Works for any
+    number of models >= 2, so the exact same function is used both for
+    "all models at once" and for focused two-model comparisons (caller
+    just passes a 2-entry subset of model_summaries plus the baseline it
+    cares about for that pair -- see main.py's PAIRWISE_COMPARISONS):
+
+      0. <func>_model_comparison.csv -- every (model, processor) combo's
+         cycles and real-unit equivalents.
+
+      For every processor present in EVERY model (a fair model-vs-model
+      comparison needs the same silicon on both sides), worst-case only
+      (that's the number that actually matters for characterizing cost):
+      1. <func>_<processor>_model_instruction_mix.png -- worst-case
+         instruction counts, one bar per model, grouped by instruction,
+         ranked + capped at top_n like the existing worst-case-only charts.
+      2. <func>_<processor>_model_cycles_by_instruction.png -- same, in
+         cycles instead of raw counts. Only produced for processors whose
+         cost model dict is supplied via `cost_models_by_processor` (that
+         mapping is required to price each instruction).
+
+      Across every processor with freq/wattage info in every model:
+      3. <func>_model_time_best.png / _worst.png / _both.png -- runtime
+         (\u00b5s, log scale), one bar-group per processor, one bar per
+         model. _both.png shows best-case and worst-case side by side.
+      4. <func>_model_energy_best.png / _worst.png / _both.png -- energy
+         per call (\u00b5J, log scale), same layout.
+      5. <func>_model_performance_vs_energy_best.png / _worst.png /
+         _both.png -- scatter of max step frequency vs energy per call,
+         one point per (processor, model[, case]), colored by model. With
+         exactly 2 models, a thin line connects each processor's two
+         model-points so the gap between models is visible at a glance
+         (reuses the same connector logic _performance_vs_energy_scatter
+         already uses to link a processor's best/worst points).
+      6. <func>_model_overhead_ratio.png -- runtime and energy of every
+         other model as a multiple of `baseline_label`'s (default: the
+         first model given), per processor -- e.g. "the SNN takes 3.2x as
+         long and 2.8x the energy of the baseline on ARMCortexM4F". This
+         is the single most direct "what does the SNN cost you" figure,
+         isolated from everything else here.
+
+    Models/processors missing data, or missing freq/wattage for a given
+    processor, are noted and excluded from the relevant chart rather than
+    silently plotted as zero.
+
+    Returns the list of saved file paths (CSV first, then PNGs).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    saved = []
+
+    if len(model_summaries) < 2:
+        print("Need at least 2 models to run a model comparison -- skipping.")
+        return saved
+
+    model_labels = list(model_summaries.keys())
+    baseline_label = baseline_label or model_labels[0]
+    if baseline_label not in model_summaries:
+        raise KeyError(f"baseline_label {baseline_label!r} not in "
+                        f"model_summaries ({model_labels})")
+
+    csv_path = write_model_comparison_csv(model_summaries, func_name=func_name, out_dir=out_dir)
+    saved.append(csv_path)
+
+    model_color = {label: MODEL_COLORS[i % len(MODEL_COLORS)]
+                   for i, label in enumerate(model_labels)}
+
+    # ---- processors present in EVERY model ------------------------------
+    common_procs = sorted(set.intersection(*(set(s) for s in model_summaries.values())))
+    all_procs = set().union(*(set(s) for s in model_summaries.values()))
+    missing_procs = sorted(all_procs - set(common_procs))
+    if missing_procs:
+        print(f"Note: skipping {missing_procs} in model comparison charts "
+              f"-- not present in every model's results.")
+
+    # ---- 1 & 2: per-processor instruction mix / cycles-by-instruction ---
+    for proc in common_procs:
+        worst_insns = {label: model_summaries[label][proc].get("worst_insn_counts", Counter())
+                        for label in model_labels}
+
+        fig, ax = plt.subplots(figsize=(10, 5.5))
+        _multi_grouped_bar_chart(
+            ax, worst_insns, "Instruction count",
+            f"{func_name} on {proc}: worst-case instruction mix "
+            f"({' vs '.join(model_labels)})",
+            colors=[model_color[l] for l in model_labels], top_n=top_n)
+        fig.tight_layout()
+        p = os.path.join(out_dir, f"{func_name}_{proc}_model_instruction_mix.png")
+        fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+        cost_model = (cost_models_by_processor or {}).get(proc)
+        if cost_model is not None:
+            worst_cycles = {label: _cycles_by_instruction(worst_insns[label], cost_model)
+                             for label in model_labels}
+            fig, ax = plt.subplots(figsize=(10, 5.5))
+            _multi_grouped_bar_chart(
+                ax, worst_cycles, "Cycles",
+                f"{func_name} on {proc}: worst-case cycles by instruction "
+                f"({' vs '.join(model_labels)})",
+                colors=[model_color[l] for l in model_labels], top_n=top_n)
+            fig.tight_layout()
+            p = os.path.join(out_dir, f"{func_name}_{proc}_model_cycles_by_instruction.png")
+            fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    # ---- processors with real freq/wattage info in EVERY model ---------
+    metrics = {label: {proc: _processor_physical_metrics(s) for proc, s in summaries.items()}
+               for label, summaries in model_summaries.items()}
+    physical_procs = sorted(
+        proc for proc in common_procs
+        if all(metrics[label][proc]["wcet_step_hz"] is not None for label in model_labels))
+    skipped_physical = sorted(set(common_procs) - set(physical_procs))
+    if skipped_physical:
+        print(f"Note: skipping physical-unit model-comparison charts for "
+              f"{skipped_physical} (no freq_mhz/wattage for at least one model).")
+
+    if not physical_procs:
+        print("No processor has freq/wattage info in every model -- skipping "
+              "time/energy/scatter/overhead charts (only the CSV and any "
+              "instruction-mix charts above were written).")
+        print("Saved:")
+        for p in saved:
+            print(f"  {p}")
+        return saved
+
+    # ---- 3: time charts (microseconds) ----------------------------------
+    bcet_us = {l: [metrics[l][proc]["bcet_time_s"] * 1e6 for proc in physical_procs]
+               for l in model_labels}
+    wcet_us = {l: [metrics[l][proc]["wcet_time_s"] * 1e6 for proc in physical_procs]
+               for l in model_labels}
+
+    fig, ax = plt.subplots(figsize=(max(6, 1.1 * len(physical_procs)), 5.5))
+    _grouped_bar_by_processor(ax, physical_procs, bcet_us,
+                               "Entry-function runtime (\u00b5s, log scale)",
+                               f"{func_name}: best-case runtime, model comparison",
+                               colors=[model_color[l] for l in model_labels],
+                               value_fmt="{:.3g}")
+    fig.tight_layout()
+    p = os.path.join(out_dir, f"{func_name}_model_time_best.png")
+    fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    fig, ax = plt.subplots(figsize=(max(6, 1.1 * len(physical_procs)), 5.5))
+    _grouped_bar_by_processor(ax, physical_procs, wcet_us,
+                               "Entry-function runtime (\u00b5s, log scale)",
+                               f"{func_name}: worst-case runtime, model comparison",
+                               colors=[model_color[l] for l in model_labels],
+                               value_fmt="{:.3g}")
+    fig.tight_layout()
+    p = os.path.join(out_dir, f"{func_name}_model_time_worst.png")
+    fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    fig, axes = plt.subplots(1, 2, figsize=(max(12, 2.2 * len(physical_procs)), 5.5))
+    _grouped_bar_by_processor(axes[0], physical_procs, bcet_us,
+                               "Runtime (\u00b5s, log scale)", "Best case (BCET)",
+                               colors=[model_color[l] for l in model_labels])
+    _grouped_bar_by_processor(axes[1], physical_procs, wcet_us,
+                               "Runtime (\u00b5s, log scale)", "Worst case (WCET)",
+                               colors=[model_color[l] for l in model_labels])
+    fig.suptitle(f"{func_name}: runtime across processors, model comparison")
+    fig.tight_layout()
+    p = os.path.join(out_dir, f"{func_name}_model_time_both.png")
+    fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    # ---- 4: energy charts (microjoules) ----------------------------------
+    bcet_uj = {l: [metrics[l][proc]["bcet_energy_j"] * 1e6 for proc in physical_procs]
+               for l in model_labels}
+    wcet_uj = {l: [metrics[l][proc]["wcet_energy_j"] * 1e6 for proc in physical_procs]
+               for l in model_labels}
+
+    fig, ax = plt.subplots(figsize=(max(6, 1.1 * len(physical_procs)), 5.5))
+    _grouped_bar_by_processor(ax, physical_procs, bcet_uj,
+                               "Energy per call (\u00b5J, log scale)",
+                               f"{func_name}: best-case energy, model comparison",
+                               colors=[model_color[l] for l in model_labels],
+                               value_fmt="{:.3g}")
+    fig.tight_layout()
+    p = os.path.join(out_dir, f"{func_name}_model_energy_best.png")
+    fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    fig, ax = plt.subplots(figsize=(max(6, 1.1 * len(physical_procs)), 5.5))
+    _grouped_bar_by_processor(ax, physical_procs, wcet_uj,
+                               "Energy per call (\u00b5J, log scale)",
+                               f"{func_name}: worst-case energy, model comparison",
+                               colors=[model_color[l] for l in model_labels],
+                               value_fmt="{:.3g}")
+    fig.tight_layout()
+    p = os.path.join(out_dir, f"{func_name}_model_energy_worst.png")
+    fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    fig, axes = plt.subplots(1, 2, figsize=(max(12, 2.2 * len(physical_procs)), 5.5))
+    _grouped_bar_by_processor(axes[0], physical_procs, bcet_uj,
+                               "Energy per call (\u00b5J, log scale)", "Best case (BCET)",
+                               colors=[model_color[l] for l in model_labels])
+    _grouped_bar_by_processor(axes[1], physical_procs, wcet_uj,
+                               "Energy per call (\u00b5J, log scale)", "Worst case (WCET)",
+                               colors=[model_color[l] for l in model_labels])
+    fig.suptitle(f"{func_name}: energy per call across processors, model comparison")
+    fig.tight_layout()
+    p = os.path.join(out_dir, f"{func_name}_model_energy_both.png")
+    fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    # ---- 5: performance-vs-energy scatter --------------------------------
+    p_best = os.path.join(out_dir, f"{func_name}_model_performance_vs_energy_best.png")
+    _performance_vs_energy_scatter(
+        p_best,
+        [dict(names=physical_procs,
+              xs=[metrics[l][proc]["bcet_step_hz"] for proc in physical_procs],
+              ys=[metrics[l][proc]["bcet_energy_j"] for proc in physical_procs],
+              color=model_color[l], suffix="", legend=l)
+         for l in model_labels],
+        "Performance vs Energy, model comparison (best case)")
+    saved.append(p_best)
+
+    p_worst = os.path.join(out_dir, f"{func_name}_model_performance_vs_energy_worst.png")
+    _performance_vs_energy_scatter(
+        p_worst,
+        [dict(names=physical_procs,
+              xs=[metrics[l][proc]["wcet_step_hz"] for proc in physical_procs],
+              ys=[metrics[l][proc]["wcet_energy_j"] for proc in physical_procs],
+              color=model_color[l], suffix="", legend=l)
+         for l in model_labels],
+        "Performance vs Energy, model comparison (worst case)")
+    saved.append(p_worst)
+
+    p_both = os.path.join(out_dir, f"{func_name}_model_performance_vs_energy_both.png")
+    both_series = []
+    for l in model_labels:
+        both_series.append(dict(
+            names=physical_procs,
+            xs=[metrics[l][proc]["bcet_step_hz"] for proc in physical_procs],
+            ys=[metrics[l][proc]["bcet_energy_j"] for proc in physical_procs],
+            color=model_color[l], suffix=" (best)", legend=f"{l} (best)"))
+        both_series.append(dict(
+            names=physical_procs,
+            xs=[metrics[l][proc]["wcet_step_hz"] for proc in physical_procs],
+            ys=[metrics[l][proc]["wcet_energy_j"] for proc in physical_procs],
+            color=model_color[l], suffix=" (worst)", legend=f"{l} (worst)"))
+    _performance_vs_energy_scatter(
+        p_both, both_series,
+        "Performance vs Energy, model comparison (best & worst case)")
+    saved.append(p_both)
+
+    # ---- 6: overhead ratio (every other model vs baseline_label) --------
+    other_labels = [l for l in model_labels if l != baseline_label]
+    if other_labels:
+        fig, axes = plt.subplots(1, 2, figsize=(max(10, 1.6 * len(physical_procs)), 5.5))
+        for ax, metric_key, title in (
+            (axes[0], "wcet_time_s", "Runtime overhead (worst case)"),
+            (axes[1], "wcet_energy_j", "Energy overhead (worst case)"),
+        ):
+            ratios = {
+                l: [metrics[l][proc][metric_key] / metrics[baseline_label][proc][metric_key]
+                    for proc in physical_procs]
+                for l in other_labels
+            }
+            _grouped_bar_by_processor(
+                ax, physical_procs, ratios, f"multiple of {baseline_label}", title,
+                colors=[model_color[l] for l in other_labels],
+                value_fmt="{:.2f}x", log_scale=False)
+            ax.axhline(1.0, color="black", linewidth=1, linestyle="--")
+        fig.suptitle(f"{func_name}: overhead relative to '{baseline_label}'")
+        fig.tight_layout()
+        p = os.path.join(out_dir, f"{func_name}_model_overhead_ratio.png")
+        fig.savefig(p, dpi=150); plt.close(fig); saved.append(p)
+
+    print(f"\n=== Model comparison for '{func_name}' ===\n")
+    for l in model_labels:
+        print(f"  {l}:")
+        for proc in physical_procs:
+            m = metrics[l][proc]
+            print(f"    {proc:<20} BCET={m['bcet_time_s']:.3e}s  WCET={m['wcet_time_s']:.3e}s  "
+                  f"BCET_E={m['bcet_energy_j']:.3e}J  WCET_E={m['wcet_energy_j']:.3e}J")
     print()
 
     print("Saved:")

@@ -38,7 +38,7 @@ from asmcfg import compile_c_to_asm, parse_function_to_cfg, list_functions
 from costmodel import load_cost_model, annotate_block_costs
 from loops import collapse_all_loops, label_loops_from_markers
 from path_search import analyze_paths
-from stats import show_stats, compare_processors
+from stats import show_stats, compare_processors, compare_models
 from inline_unroll import flatten_c_file, annotate_only
 from processors import get_processor_config, PROCESSOR_CONFIGS
 
@@ -47,8 +47,42 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # ============================= CONFIGURATION =============================
 # Edit these constants and re-run: `python3 main.py`
 
-C_FILE = "../examples/spiking_eegnet.c"          # C source file to analyze
-FUNC_NAME = "entry"                  # function name to analyze
+MODELS = {
+    # label -> C source file. Every label is run through the exact same
+    # pipeline (same FUNC_NAME, same processors, same opt level, same
+    # onnx2c-bug-patched C), so results are directly comparable
+    # model-to-model. `baseline_label` below picks which one the
+    # overhead-ratio chart treats as "1.0x" -- everything else is
+    # reported as a multiple of it. Add/remove entries here to compare
+    # more than two models; nothing downstream is hardcoded to exactly 2.
+    "baseline_eegnet":    "../examples/baseline_eegnet.c",
+    "snnbaseline_eegnet": "../examples/snnbaseline_eegnet.c",
+    "spiking_eegnet":     "../examples/spiking_eegnet.c",
+}
+BASELINE_LABEL = "baseline_eegnet"     # which MODELS key the overhead-ratio
+                                        # chart normalizes against (must be
+                                        # a key in MODELS)
+
+PAIRWISE_COMPARISONS = [
+    # In addition to the single all-models comparison (which normalizes
+    # every model's overhead ratio against BASELINE_LABEL), also run a set
+    # of focused two-model comparisons -- each gets its own subfolder under
+    # results/_model_comparison_<name>/, with its own overhead-ratio
+    # baseline so the "what did THIS specific change cost" question is
+    # answered directly rather than needing to be inferred from the 3-way
+    # chart. (subfolder_name, [model labels to include], overhead baseline)
+    # cost of converting ANN EEGNet -> SNN as-is (no hyperparameter search)
+    ("baseline_vs_snnbaseline",
+     ["baseline_eegnet", "snnbaseline_eegnet"], "baseline_eegnet"),
+    # effect of Optuna-searching the spiking hyperparameters, starting
+    # from the naive SNN conversion
+    ("snnbaseline_vs_spiking",
+     ["snnbaseline_eegnet", "spiking_eegnet"], "snnbaseline_eegnet"),
+]
+
+FUNC_NAME = "entry"                   # function name to analyze -- must
+                                        # exist under this same name in
+                                        # every model's C file
 
 OPT_LEVEL = "O0"                       # gcc optimization level: O0/O1/O2/O3
                                         # (O0 recommended -- higher levels
@@ -386,18 +420,19 @@ def analyze_one_processor(c_file, func_name, opt_level, processor_name,
     return result
 
 
-def main():
-    c_file = C_FILE
-    func_name = FUNC_NAME
-    opt_level = OPT_LEVEL
-    loop_bounds_path = LOOP_BOUNDS_PATH
-    keep_asm = KEEP_ASM
-    show_asm_blocks = SHOW_ASM_BLOCKS
-
+def analyze_one_model(label, c_file, func_name, opt_level, loop_bounds_path,
+                       processors, results_root, show_asm_blocks, keep_asm):
+    """Run the full flatten/annotate -> per-processor -> within-model
+    processor-comparison pipeline for a single model's C file (this is
+    exactly what main()'s body used to do inline, for the one hardcoded
+    C_FILE -- now factored out so it can be called once per entry in
+    MODELS). Returns {processor_name: result}, for use in the cross-model
+    comparison in main()."""
     if FLATTEN:
         flat_path = FLATTEN_OUT or (os.path.splitext(c_file)[0] + ".flat.c")
         _, loop_infos = flatten_c_file(c_file, flat_path, entry=func_name)
-        print(f"Flattened '{c_file}' -> '{flat_path}' (fully inlined; loops left intact)")
+        print(f"[{label}] Flattened '{c_file}' -> '{flat_path}' "
+              f"(fully inlined; loops left intact)")
         c_file = flat_path
     else:
         annotated_path = os.path.splitext(c_file)[0] + ".annotated.c"
@@ -405,31 +440,27 @@ def main():
         c_file = annotated_path
 
     n_resolved = sum(1 for li in loop_infos.values() if li.resolved)
-    print(f"Found {len(loop_infos)} loop(s) in the C source; "
+    print(f"[{label}] Found {len(loop_infos)} loop(s) in the C source; "
           f"{n_resolved} statically resolved from the source, "
           f"{len(loop_infos) - n_resolved} need a human-supplied bound.")
 
-    # NOTE: compilation, CFG parsing, and loop-bound resolution now all
-    # happen ONCE PER PROCESSOR, inside the loop below -- each target has
-    # its own cross-compiler and its own compiled assembly (see
-    # processors.py), so there is no single shared CFG to reuse across
-    # targets any more. `loop_infos` (the AST-level loop info) is still
-    # computed once above, since it comes from the C source itself and
-    # doesn't depend on which compiler eventually consumes it.
-    processors = discover_processors(PROCESSORS_DIR, COST_MODEL_PATH)
-    proc_names = [name for name, _ in processors] or ["default"]
-    print(f"\nRunning pipeline for {len(processors)} processor(s): "
-          f"{', '.join(proc_names)}\n")
-
-    results_root = os.path.join(STATS_OUT_DIR, "results")
+    # NOTE: compilation, CFG parsing, and loop-bound resolution all happen
+    # ONCE PER PROCESSOR, inside the loop below -- each target has its own
+    # cross-compiler and its own compiled assembly (see processors.py), so
+    # there is no single shared CFG to reuse across targets. `loop_infos`
+    # (the AST-level loop info) is still computed once above per model,
+    # since it comes from that model's C source itself and doesn't depend
+    # on which compiler eventually consumes it.
+    model_results_root = os.path.join(results_root, label)
     summaries = {}
     for name, cost_model_path in processors:
         # "default" only ever comes from discover_processors' legacy
         # fallback (no PROCESSORS_DIR / no *.json files); every other name
         # is one of the fixed, registered targets in processors.py.
         processor_name = None if name == "default" else name
-        print(f"\n{'=' * 70}\nProcessor: {name}  (cost model: {cost_model_path})\n{'=' * 70}")
-        proc_out_dir = os.path.join(results_root, name)
+        print(f"\n{'=' * 70}\nModel: {label}   Processor: {name}  "
+              f"(cost model: {cost_model_path})\n{'=' * 70}")
+        proc_out_dir = os.path.join(model_results_root, name)
         result = analyze_one_processor(
             c_file, func_name, opt_level, processor_name,
             loop_infos, loop_bounds_path, cost_model_path,
@@ -437,8 +468,68 @@ def main():
         summaries[name] = result
 
     if len(summaries) > 1:
-        compare_out_dir = os.path.join(results_root, "_comparison")
+        compare_out_dir = os.path.join(model_results_root, "_comparison")
         compare_processors(summaries, func_name=func_name, out_dir=compare_out_dir)
+
+    return summaries
+
+
+def main():
+    func_name = FUNC_NAME
+    opt_level = OPT_LEVEL
+    loop_bounds_path = LOOP_BOUNDS_PATH
+    keep_asm = KEEP_ASM
+    show_asm_blocks = SHOW_ASM_BLOCKS
+
+    # Processors are discovered once and shared across every model -- all
+    # models are compiled for, and priced on, the exact same set of
+    # targets, which is what makes the cross-model comparison below a
+    # fair, apples-to-apples one.
+    processors = discover_processors(PROCESSORS_DIR, COST_MODEL_PATH)
+    proc_names = [name for name, _ in processors] or ["default"]
+    print(f"Running pipeline for {len(MODELS)} model(s) -- "
+          f"{', '.join(MODELS)} -- across {len(processors)} processor(s): "
+          f"{', '.join(proc_names)}\n")
+
+    # Cost models loaded once per processor and handed to compare_models
+    # so it can price instruction-mix differences between models into
+    # cycles (not just raw counts) -- see compare_models' item #2.
+    cost_models_by_processor = {
+        name: load_cost_model(cost_model_path) for name, cost_model_path in processors
+    }
+
+    results_root = os.path.join(STATS_OUT_DIR, "results")
+    all_summaries = {}
+    for label, c_file in MODELS.items():
+        print(f"\n{'#' * 70}\nModel: {label}  ({c_file})\n{'#' * 70}")
+        all_summaries[label] = analyze_one_model(
+            label, c_file, func_name, opt_level, loop_bounds_path,
+            processors, results_root, show_asm_blocks, keep_asm)
+
+    if len(all_summaries) > 1:
+        model_compare_out_dir = os.path.join(results_root, "_model_comparison")
+        compare_models(all_summaries, cost_models_by_processor=cost_models_by_processor,
+                       baseline_label=BASELINE_LABEL, func_name=func_name,
+                       out_dir=model_compare_out_dir)
+
+        # Focused two-model comparisons (see PAIRWISE_COMPARISONS above) --
+        # each is just compare_models() again on a 2-entry subset of
+        # all_summaries, with its own baseline, so e.g. "snnbaseline vs
+        # spiking" isn't diluted by baseline_eegnet also being on the chart.
+        for name, labels, pair_baseline in PAIRWISE_COMPARISONS:
+            missing = [l for l in labels if l not in all_summaries]
+            if missing:
+                print(f"Skipping pairwise comparison '{name}': "
+                      f"model(s) {missing} not in MODELS -- add them to "
+                      f"MODELS above to enable this comparison.")
+                continue
+            subset = {l: all_summaries[l] for l in labels}
+            pair_out_dir = os.path.join(results_root, f"_model_comparison_{name}")
+            print(f"\n{'#' * 70}\nPairwise model comparison: "
+                  f"{' vs '.join(labels)}  ({pair_out_dir})\n{'#' * 70}")
+            compare_models(subset, cost_models_by_processor=cost_models_by_processor,
+                           baseline_label=pair_baseline, func_name=func_name,
+                           out_dir=pair_out_dir)
 
 
 if __name__ == "__main__":
