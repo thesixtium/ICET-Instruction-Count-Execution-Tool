@@ -388,17 +388,21 @@ def analyze_one_processor(c_file, func_name, opt_level, processor_name,
     g, collapsed_entry = collapse_all_loops(g, entry, bounds)
     result = analyze_paths(g, collapsed_entry)
 
-    # Stash this target's physical characteristics (clock frequency in MHz,
+    # Stash this target's physical characteristics (clock frequency in Hz,
     # active-mode wattage) alongside its cycle counts. Raw cycle counts are
     # NOT comparable across processors with different instruction sets and
     # clock speeds -- an AVR cycle at 16MHz and a Cortex-M7 cycle at 216MHz
     # represent wildly different amounts of wall-clock time, and a single
     # AVR instruction often does less work per cycle than a dual-issue M7
-    # instruction. Carrying freq_mhz/wattage through lets stats.py convert
+    # instruction. Carrying freq_hz/wattage through lets stats.py convert
     # every processor's result into real seconds and real joules, which
     # *are* an apples-to-apples basis for cross-processor comparison
     # regardless of ISA.
-    result["freq_mhz"] = cost_model.get("freq")
+    #
+    # NOTE: the cost-model JSON's "freq" field is expected to already be in
+    # Hz (e.g. 216000000 for a 216 MHz Cortex-M7) -- NOT MHz or kHz. stats.py
+    # uses this value as-is with no unit conversion.
+    result["freq_hz"] = cost_model.get("freq")
     result["wattage"] = cost_model.get("wattage")
 
     print(f"=== BCET/WCET estimate for '{func_name}' on {processor_name} "

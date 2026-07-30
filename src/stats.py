@@ -218,7 +218,36 @@ def _top_node_costs(g, nodes, cost_field, top_n=20):
     return items[:top_n], total
 
 
-def _hotspot_bar_and_donut(fig, items_top, total, title_prefix, top_n=20):
+def _top_node_cost_deltas(g, nodes, top_n=20):
+    """Rank graph nodes (blocks and/or collapsed loops) by how much MORE
+    they cost in the worst case than in the best case (cost_worst -
+    cost_best), and return (top items, total-delta-across-all-nodes).
+
+    This is the key diagnostic for "why is WCET so much bigger than
+    BCET": a node with cost_best=cost_worst contributes nothing to the
+    gap even if it's expensive in absolute terms (e.g. a loop that always
+    runs a fixed number of times), while a node with a big delta is one
+    whose bound is genuinely uncertain (e.g. a loop with a [1, 200]
+    iteration range) and is therefore a real driver of the gap. Nodes
+    where the worst case is NOT more expensive than the best case
+    (delta <= 0) are excluded entirely, since they aren't part of the
+    story of "what makes the worst case worse".
+    """
+    items = []
+    for n in nodes:
+        d = g.nodes[n]
+        label = d.get("label") or f"block{n}"
+        cb = d.get("cost_best", d.get("cost", 0))
+        cw = d.get("cost_worst", d.get("cost", 0))
+        delta = cw - cb
+        if delta > 0:
+            items.append((label, delta))
+    items.sort(key=lambda t: -t[1])
+    total = sum(v for _l, v in items)
+    return items[:top_n], total
+
+
+def _hotspot_bar_and_donut(fig, items_top, total, title_prefix, top_n=20, ylabel="Worst-case cycles"):
     """One figure, two panels: a ranked bar+Pareto chart of the top
     contributors, and a donut chart showing how much of the total those
     top contributors account for vs. everything else."""
@@ -236,7 +265,7 @@ def _hotspot_bar_and_donut(fig, items_top, total, title_prefix, top_n=20):
     ax_bar.bar(x, vals, color="#C44E52")
     ax_bar.set_xticks(list(x))
     ax_bar.set_xticklabels(labels, rotation=60, ha="right", fontsize=7)
-    ax_bar.set_ylabel("Worst-case cycles")
+    ax_bar.set_ylabel(ylabel)
     ax_bar.set_title(f"{title_prefix}: top {len(labels)} contributors")
 
     running, cum_pct = 0, []
@@ -257,7 +286,7 @@ def _hotspot_bar_and_donut(fig, items_top, total, title_prefix, top_n=20):
         donut_vals, labels=donut_labels, colors=colors, autopct="%1.1f%%",
         pctdistance=0.75, startangle=90,
         wedgeprops=dict(width=0.4))
-    ax_donut.set_title("Share of worst-case cycles")
+    ax_donut.set_title("Share of total")
 
 
 def write_insn_counts_csv(best_insns, worst_insns, cost_model, func_name="function", out_dir="."):
@@ -284,7 +313,7 @@ def write_insn_counts_csv(best_insns, worst_insns, cost_model, func_name="functi
 
 def _processor_physical_metrics(s):
     """Convert one processor's raw cycle counts into real, ISA-independent
-    physical units using its clock frequency (freq_mhz) and active-mode
+    physical units using its clock frequency (freq_hz) and active-mode
     wattage -- both carried on the summary dict by main.py, straight from
     that processor's cost-model JSON.
 
@@ -303,18 +332,25 @@ def _processor_physical_metrics(s):
                                           (= wattage * time)
       bcet_step_hz / wcet_step_hz     -- max sustainable call rate, Hz
                                           (= 1 / time)
-    Missing freq_mhz/wattage (e.g. legacy "default" x86 sanity-check mode,
+    Missing freq_hz/wattage (e.g. legacy "default" x86 sanity-check mode,
     which has no associated silicon) yield None for every derived field.
+
+    NOTE on units: `freq_hz` is expected to already be in Hz (e.g.
+    216000000 for a 216 MHz Cortex-M7, 72000000 for a 72 MHz STM32L433)
+    -- NOT MHz or kHz. Every cost-model JSON's "freq" field should be
+    given directly in Hz; this function uses it as-is with no unit
+    conversion. If the numbers look off (e.g. bcet_step_hz/wcet_step_hz
+    come out implausibly large or small), double check the raw "freq"
+    value in that processor's JSON is actually in Hz and not MHz/kHz.
     """
-    freq_mhz = s.get("freq_mhz")
+    freq_hz = s.get("freq_hz")
     wattage = s.get("wattage")
-    if not freq_mhz or wattage is None:
+    if not freq_hz or wattage is None:
         return dict(freq_hz=None,
                     bcet_time_s=None, wcet_time_s=None,
                     bcet_energy_j=None, wcet_energy_j=None,
                     bcet_step_hz=None, wcet_step_hz=None)
 
-    freq_hz = freq_mhz * 1e6
     b_cycles, w_cycles = s["best_cycles"], s["worst_cycles"]
     b_time = b_cycles / freq_hz
     w_time = w_cycles / freq_hz
@@ -348,7 +384,7 @@ def write_processor_comparison_csv(summaries, func_name="function", out_dir=".")
     with open(path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow([
-            "processor", "freq_mhz", "wattage_w",
+            "processor", "freq_hz", "wattage_w",
             "bcet_cycles", "wcet_cycles", "wcet_bcet_ratio",
             "bcet_time_s", "wcet_time_s",
             "bcet_energy_j", "wcet_energy_j",
@@ -359,7 +395,7 @@ def write_processor_comparison_csv(summaries, func_name="function", out_dir=".")
             ratio = (w / b) if b else float("nan")
             m = metrics[name]
             writer.writerow([
-                name, s.get("freq_mhz"), s.get("wattage"),
+                name, s.get("freq_hz"), s.get("wattage"),
                 b, w, f"{ratio:.3f}",
                 m["bcet_time_s"], m["wcet_time_s"],
                 m["bcet_energy_j"], m["wcet_energy_j"],
@@ -489,10 +525,13 @@ def _ranked_bar_chart(ax, ordered_names, vals, ylabel, title, color, value_fmt="
                  value_fmt.format(v), ha="center", va="bottom", fontsize=8)
 
 
-def _performance_vs_energy_scatter(out_path, series, title):
+def _performance_vs_energy_scatter(out_path, series, title, log_scale=False):
     """Plot one performance-vs-energy chart. `series` is a list of dicts,
     each `{"names": [...], "xs": [...], "ys": [...], "color": "#...",
-    "suffix": "...", "legend": "..." or None}`.
+    "suffix": "...", "legend": "..." or None}`. `xs` are expected in Hz
+    (max sustainable step frequency) -- this function converts them to
+    kHz for display, since raw Hz values push tick labels into the
+    hundreds-of-thousands/millions range and read poorly.
 
     One dict -> a plain best-only or worst-only chart (empty suffix, no
     legend needed). Two dicts (best and worst) -> both cases plotted
@@ -500,11 +539,18 @@ def _performance_vs_energy_scatter(out_path, series, title):
     a processor's best-case point to its worst-case point so the spread
     is visible at a glance, and each label gets a " (best)"/" (worst)"
     suffix plus a matching point color so the two points for the same
-    processor stay distinguishable. Linear axes with plain-decimal tick
-    labels throughout (no scientific notation), and every label is placed
-    to avoid overlapping any other label or spilling outside the axes.
+    processor stay distinguishable.
+
+    `log_scale`: if True, both axes are log-scaled instead of linear.
+    Useful when points span several orders of magnitude (e.g. a tiny
+    8-bit MCU next to a Cortex-M7) and would otherwise all clump into one
+    corner of a linear plot. Tick labels stay plain decimal (not
+    scientific notation) either way.
     """
     fig, ax = plt.subplots(figsize=(10, 7))
+
+    # Convert Hz -> kHz for the x-axis without mutating the caller's dicts.
+    series = [dict(s, xs=[x / 1e3 for x in s["xs"]]) for s in series]
 
     all_xs = [x for s in series for x in s["xs"]]
     all_ys = [y for s in series for y in s["ys"]]
@@ -526,10 +572,22 @@ def _performance_vs_energy_scatter(out_path, series, title):
         ax.scatter(s["xs"], s["ys"], s=90, color=s["color"], zorder=3,
                     label=s.get("legend"))
 
-    x_span = max(all_xs) - min(all_xs) if len(all_xs) > 1 else (max(all_xs, default=1) or 1)
-    y_span = max(all_ys) - min(all_ys) if len(all_ys) > 1 else (max(all_ys, default=1) or 1)
-    ax.set_xlim(min(all_xs) - 0.18 * x_span, max(all_xs) + 0.22 * x_span)
-    ax.set_ylim(min(all_ys) - 0.18 * y_span, max(all_ys) + 0.22 * y_span)
+    if log_scale:
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        # Multiplicative padding, since additive padding doesn't make
+        # sense once the axis is log-scaled.
+        x_lo = min(all_xs) / 1.6 if all_xs else 1
+        x_hi = max(all_xs) * 1.6 if all_xs else 10
+        y_lo = min(all_ys) / 1.6 if all_ys else 1
+        y_hi = max(all_ys) * 1.6 if all_ys else 10
+        ax.set_xlim(max(x_lo, 1e-9), x_hi)
+        ax.set_ylim(max(y_lo, 1e-9), y_hi)
+    else:
+        x_span = max(all_xs) - min(all_xs) if len(all_xs) > 1 else (max(all_xs, default=1) or 1)
+        y_span = max(all_ys) - min(all_ys) if len(all_ys) > 1 else (max(all_ys, default=1) or 1)
+        ax.set_xlim(min(all_xs) - 0.18 * x_span, max(all_xs) + 0.22 * x_span)
+        ax.set_ylim(min(all_ys) - 0.18 * y_span, max(all_ys) + 0.22 * y_span)
 
     label_xs, label_ys, label_texts, label_colors = [], [], [], []
     for s in series:
@@ -540,8 +598,8 @@ def _performance_vs_energy_scatter(out_path, series, title):
             label_colors.append(s["color"])
     _place_nonoverlapping_labels(fig, ax, label_xs, label_ys, label_texts, label_colors)
 
-    ax.set_xlabel("Maximum Step Frequency (Hz)")
-    ax.set_ylabel("Energy per Step (J)")
+    ax.set_xlabel("Maximum Step Frequency (kHz)" + (" (log scale)" if log_scale else ""))
+    ax.set_ylabel("Energy per Step (J)" + (" (log scale)" if log_scale else ""))
     ax.set_title(title)
     ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.6)
 
@@ -560,7 +618,7 @@ def _performance_vs_energy_scatter(out_path, series, title):
 
 def compare_processors(summaries, func_name="function", out_dir=".", top_n=20):
     """Given `summaries`: {processor_name -> {"best_cycles", "worst_cycles",
-    "best_insn_counts", "worst_insn_counts", "freq_mhz", "wattage"}}, save:
+    "best_insn_counts", "worst_insn_counts", "freq_hz", "wattage"}}, save:
 
       0. <func>_processor_comparison.csv -- cycles AND their real-unit
          equivalents (seconds, joules, max sustainable call rate Hz) per
@@ -578,7 +636,7 @@ def compare_processors(summaries, func_name="function", out_dir=".", top_n=20):
       <func>_processor_energy_best.png / _worst.png / _both.png
          Energy per call in microjoules (log scale), same layout.
       <func>_processor_performance_vs_energy_best.png / _worst.png / _both.png
-         Scatter of max sustainable call rate (Hz, x-axis) vs energy per
+         Scatter of max sustainable call rate (kHz, x-axis) vs energy per
          call (J, y-axis), linear axes with plain-decimal tick labels.
          _best.png / _worst.png plot one point per processor (its
          best-case or worst-case figures respectively); _both.png plots
@@ -586,8 +644,12 @@ def compare_processors(summaries, func_name="function", out_dir=".", top_n=20):
          single-case charts -- colored and labeled by case, with a thin
          line connecting each processor's best-case point to its
          worst-case point so the spread is visible at a glance.
+      <func>_processor_performance_vs_energy_best_log.png / _worst_log.png / _both_log.png
+         Same three scatters, but with log-log axes -- use these when
+         processors span several orders of magnitude and the linear
+         version clumps everything into one corner.
 
-    Processors missing freq_mhz/wattage (the legacy x86 "default" sanity
+    Processors missing freq_hz/wattage (the legacy x86 "default" sanity
     -check mode, which has no real silicon behind it) are included in the
     CSV but skipped in every chart below, since there's nothing physical
     to convert their cycle counts into.
@@ -605,7 +667,7 @@ def compare_processors(summaries, func_name="function", out_dir=".", top_n=20):
     saved.append(csv_path)
 
     metrics = {name: _processor_physical_metrics(s) for name, s in summaries.items()}
-    # Only processors with a real freq_mhz/wattage can be converted to
+    # Only processors with a real freq_hz/wattage can be converted to
     # actual time/energy -- everything downstream of here is restricted to
     # those, so the physical-unit charts never silently plot a nonsense
     # zero/None for the legacy sanity-check target.
@@ -613,7 +675,7 @@ def compare_processors(summaries, func_name="function", out_dir=".", top_n=20):
     skipped = [n for n in summaries if n not in physical_names]
     if skipped:
         print(f"Note: skipping physical-unit charts for {skipped} "
-              f"(no freq_mhz/wattage in their cost model).")
+              f"(no freq_hz/wattage in their cost model).")
 
     if not physical_names:
         print("No processor has freq/wattage info -- skipping time/energy/"
@@ -714,38 +776,56 @@ def compare_processors(summaries, func_name="function", out_dir=".", top_n=20):
 
     # ---- performance-vs-energy scatter (best / worst / both) ----------
     p3_best = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_best.png")
+    best_series = [dict(names=order_by_best,
+                         xs=[metrics[n]["bcet_step_hz"] for n in order_by_best],
+                         ys=[metrics[n]["bcet_energy_j"] for n in order_by_best],
+                         color=BEST_COLOR, suffix="", legend=None)]
     _performance_vs_energy_scatter(
-        p3_best,
-        [dict(names=order_by_best,
-              xs=[metrics[n]["bcet_step_hz"] for n in order_by_best],
-              ys=[metrics[n]["bcet_energy_j"] for n in order_by_best],
-              color=BEST_COLOR, suffix="", legend=None)],
+        p3_best, best_series,
         "Microcontroller Performance vs Energy Consumption (best case)")
     saved.append(p3_best)
 
-    p3_worst = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_worst.png")
+    p3_best_log = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_best_log.png")
     _performance_vs_energy_scatter(
-        p3_worst,
-        [dict(names=order_by_worst,
-              xs=[metrics[n]["wcet_step_hz"] for n in order_by_worst],
-              ys=[metrics[n]["wcet_energy_j"] for n in order_by_worst],
-              color=WORST_COLOR, suffix="", legend=None)],
+        p3_best_log, best_series,
+        "Microcontroller Performance vs Energy Consumption (best case)", log_scale=True)
+    saved.append(p3_best_log)
+
+    p3_worst = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_worst.png")
+    worst_series = [dict(names=order_by_worst,
+                          xs=[metrics[n]["wcet_step_hz"] for n in order_by_worst],
+                          ys=[metrics[n]["wcet_energy_j"] for n in order_by_worst],
+                          color=WORST_COLOR, suffix="", legend=None)]
+    _performance_vs_energy_scatter(
+        p3_worst, worst_series,
         "Microcontroller Performance vs Energy Consumption (worst case)")
     saved.append(p3_worst)
 
-    p3_both = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_both.png")
+    p3_worst_log = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_worst_log.png")
     _performance_vs_energy_scatter(
-        p3_both,
-        [dict(names=order_by_worst,
-              xs=[metrics[n]["bcet_step_hz"] for n in order_by_worst],
-              ys=[metrics[n]["bcet_energy_j"] for n in order_by_worst],
-              color=BEST_COLOR, suffix=" (best)", legend="Best case (BCET)"),
-         dict(names=order_by_worst,
-              xs=[metrics[n]["wcet_step_hz"] for n in order_by_worst],
-              ys=[metrics[n]["wcet_energy_j"] for n in order_by_worst],
-              color=WORST_COLOR, suffix=" (worst)", legend="Worst case (WCET)")],
+        p3_worst_log, worst_series,
+        "Microcontroller Performance vs Energy Consumption (worst case)", log_scale=True)
+    saved.append(p3_worst_log)
+
+    p3_both = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_both.png")
+    both_series = [dict(names=order_by_worst,
+                         xs=[metrics[n]["bcet_step_hz"] for n in order_by_worst],
+                         ys=[metrics[n]["bcet_energy_j"] for n in order_by_worst],
+                         color=BEST_COLOR, suffix=" (best)", legend="Best case (BCET)"),
+                    dict(names=order_by_worst,
+                         xs=[metrics[n]["wcet_step_hz"] for n in order_by_worst],
+                         ys=[metrics[n]["wcet_energy_j"] for n in order_by_worst],
+                         color=WORST_COLOR, suffix=" (worst)", legend="Worst case (WCET)")]
+    _performance_vs_energy_scatter(
+        p3_both, both_series,
         "Microcontroller Performance vs Energy Consumption (best & worst case)")
     saved.append(p3_both)
+
+    p3_both_log = os.path.join(out_dir, f"{func_name}_processor_performance_vs_energy_both_log.png")
+    _performance_vs_energy_scatter(
+        p3_both_log, both_series,
+        "Microcontroller Performance vs Energy Consumption (best & worst case)", log_scale=True)
+    saved.append(p3_both_log)
 
     print(f"\n=== Processor comparison for '{func_name}' ===\n")
     width = max(len(n) for n in ordered_names)
@@ -775,7 +855,7 @@ def write_model_comparison_csv(model_summaries, func_name="function", out_dir=".
     with open(path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow([
-            "model", "processor", "freq_mhz", "wattage_w",
+            "model", "processor", "freq_hz", "wattage_w",
             "bcet_cycles", "wcet_cycles", "wcet_bcet_ratio",
             "bcet_time_s", "wcet_time_s",
             "bcet_energy_j", "wcet_energy_j",
@@ -787,7 +867,7 @@ def write_model_comparison_csv(model_summaries, func_name="function", out_dir=".
                 b, w = s["best_cycles"], s["worst_cycles"]
                 ratio = (w / b) if b else float("nan")
                 writer.writerow([
-                    model, proc, s.get("freq_mhz"), s.get("wattage"),
+                    model, proc, s.get("freq_hz"), s.get("wattage"),
                     b, w, f"{ratio:.3f}",
                     m["bcet_time_s"], m["wcet_time_s"],
                     m["bcet_energy_j"], m["wcet_energy_j"],
@@ -836,7 +916,12 @@ def compare_models(model_summaries, cost_models_by_processor=None,
          exactly 2 models, a thin line connects each processor's two
          model-points so the gap between models is visible at a glance
          (reuses the same connector logic _performance_vs_energy_scatter
-         already uses to link a processor's best/worst points).
+         already uses to link a processor's best/worst points). Each of
+         these three also gets a log-log twin:
+         <func>_model_performance_vs_energy_best_log.png / _worst_log.png /
+         _both_log.png -- same content, log-log axes, for when models/
+         processors span several orders of magnitude and clump together
+         on a linear plot.
       6. <func>_model_overhead_ratio.png -- runtime and energy of every
          other model as a multiple of `baseline_label`'s (default: the
          first model given), per processor -- e.g. "the SNN takes 3.2x as
@@ -915,7 +1000,7 @@ def compare_models(model_summaries, cost_models_by_processor=None,
     skipped_physical = sorted(set(common_procs) - set(physical_procs))
     if skipped_physical:
         print(f"Note: skipping physical-unit model-comparison charts for "
-              f"{skipped_physical} (no freq_mhz/wattage for at least one model).")
+              f"{skipped_physical} (no freq_hz/wattage for at least one model).")
 
     if not physical_procs:
         print("No processor has freq/wattage info in every model -- skipping "
@@ -1004,26 +1089,38 @@ def compare_models(model_summaries, cost_models_by_processor=None,
 
     # ---- 5: performance-vs-energy scatter --------------------------------
     p_best = os.path.join(out_dir, f"{func_name}_model_performance_vs_energy_best.png")
+    best_series = [dict(names=physical_procs,
+                         xs=[metrics[l][proc]["bcet_step_hz"] for proc in physical_procs],
+                         ys=[metrics[l][proc]["bcet_energy_j"] for proc in physical_procs],
+                         color=model_color[l], suffix="", legend=l)
+                   for l in model_labels]
     _performance_vs_energy_scatter(
-        p_best,
-        [dict(names=physical_procs,
-              xs=[metrics[l][proc]["bcet_step_hz"] for proc in physical_procs],
-              ys=[metrics[l][proc]["bcet_energy_j"] for proc in physical_procs],
-              color=model_color[l], suffix="", legend=l)
-         for l in model_labels],
+        p_best, best_series,
         "Performance vs Energy, model comparison (best case)")
     saved.append(p_best)
 
-    p_worst = os.path.join(out_dir, f"{func_name}_model_performance_vs_energy_worst.png")
+    p_best_log = os.path.join(out_dir, f"{func_name}_model_performance_vs_energy_best_log.png")
     _performance_vs_energy_scatter(
-        p_worst,
-        [dict(names=physical_procs,
-              xs=[metrics[l][proc]["wcet_step_hz"] for proc in physical_procs],
-              ys=[metrics[l][proc]["wcet_energy_j"] for proc in physical_procs],
-              color=model_color[l], suffix="", legend=l)
-         for l in model_labels],
+        p_best_log, best_series,
+        "Performance vs Energy, model comparison (best case)", log_scale=True)
+    saved.append(p_best_log)
+
+    p_worst = os.path.join(out_dir, f"{func_name}_model_performance_vs_energy_worst.png")
+    worst_series = [dict(names=physical_procs,
+                          xs=[metrics[l][proc]["wcet_step_hz"] for proc in physical_procs],
+                          ys=[metrics[l][proc]["wcet_energy_j"] for proc in physical_procs],
+                          color=model_color[l], suffix="", legend=l)
+                    for l in model_labels]
+    _performance_vs_energy_scatter(
+        p_worst, worst_series,
         "Performance vs Energy, model comparison (worst case)")
     saved.append(p_worst)
+
+    p_worst_log = os.path.join(out_dir, f"{func_name}_model_performance_vs_energy_worst_log.png")
+    _performance_vs_energy_scatter(
+        p_worst_log, worst_series,
+        "Performance vs Energy, model comparison (worst case)", log_scale=True)
+    saved.append(p_worst_log)
 
     p_both = os.path.join(out_dir, f"{func_name}_model_performance_vs_energy_both.png")
     both_series = []
@@ -1042,6 +1139,12 @@ def compare_models(model_summaries, cost_models_by_processor=None,
         p_both, both_series,
         "Performance vs Energy, model comparison (best & worst case)")
     saved.append(p_both)
+
+    p_both_log = os.path.join(out_dir, f"{func_name}_model_performance_vs_energy_both_log.png")
+    _performance_vs_energy_scatter(
+        p_both_log, both_series,
+        "Performance vs Energy, model comparison (best & worst case)", log_scale=True)
+    saved.append(p_both_log)
 
     # ---- 6: overhead ratio (every other model vs baseline_label) --------
     other_labels = [l for l in model_labels if l != baseline_label]
@@ -1108,6 +1211,26 @@ def show_stats(g, result, cost_model, func_name="function", out_dir=".", top_n=2
          ranked across every node in the loop-collapsed graph rather than
          just the single worst-case path (useful when the worst path and
          the "biggest loops overall" differ)
+
+      BCET-vs-WCET *gap* explainers -- these answer "why is the worst
+      case so much worse than the best case", as opposed to #1-8 above
+      which describe the worst case in isolation:
+      9. <func>_bcet_wcet_gap_hotspots.png -- blocks/loops ranked by
+         (cost_worst - cost_best), i.e. how many *extra* cycles each one
+         contributes in the worst case relative to the best case, plus a
+         donut showing how concentrated that gap is. A node with
+         cost_best == cost_worst (e.g. a loop with a fixed iteration
+         count) contributes nothing here even if it's expensive in
+         absolute terms -- only nodes whose bound is genuinely uncertain
+         (e.g. a loop with a [1, 200] iteration range) show up, which is
+         exactly what drives BCET/WCET apart.
+      10. <func>_bcet_wcet_gap_instruction_mix.png -- instructions ranked
+          by (worst_count - best_count): which specific instruction types
+          appear more often on the worst path than the best path.
+      11. <func>_bcet_wcet_gap_cycles_by_instruction.png -- same, in
+          cycles instead of raw counts, so instructions with a high
+          per-op cost (e.g. multiply/divide) are weighted correctly even
+          if they don't have the single highest extra *count*.
 
     Returns the list of saved file paths (CSV first, then PNGs).
     """
@@ -1240,6 +1363,62 @@ def show_stats(g, result, cost_model, func_name="function", out_dir=".", top_n=2
     fig.savefig(p8, dpi=150)
     plt.close(fig)
     saved.append(p8)
+
+    # 9) BCET->WCET gap hotspots: which blocks/loops account for the
+    # *difference* between best and worst case, ranked across every node
+    # in the collapsed graph. Unlike #7/#8 (which rank by absolute
+    # worst-case cost), this ranks by (cost_worst - cost_best), so a loop
+    # that's expensive but has the SAME cost in both cases (fixed trip
+    # count) drops out entirely, while a loop whose bound genuinely swings
+    # between best and worst case rises to the top -- that's the thing
+    # actually responsible for the gap between the two bounds.
+    gap_items, gap_total = _top_node_cost_deltas(g, list(g.nodes), top_n=top_n)
+    total_best = sum(d.get("cost_best", d.get("cost", 0)) for _n, d in g.nodes(data=True))
+    total_worst = sum(d.get("cost_worst", d.get("cost", 0)) for _n, d in g.nodes(data=True))
+    overall_gap = total_worst - total_best
+    print(f"Overall BCET->WCET gap across the graph: {overall_gap} cycles "
+          f"(worst total {total_worst} vs best total {total_best}); "
+          f"top {min(top_n, len(gap_items))} nodes account for "
+          f"{100.0 * gap_total / overall_gap:.1f}% of the *positive* gap "
+          f"contributions.\n" if overall_gap > 0 else "")
+    fig = plt.figure(figsize=(13, 5.5))
+    _hotspot_bar_and_donut(fig, gap_items, gap_total,
+                            f"{func_name}: BCET\u2192WCET gap", top_n=top_n,
+                            ylabel="Extra cycles in worst case (cost_worst \u2212 cost_best)")
+    fig.tight_layout()
+    p9 = os.path.join(out_dir, f"{func_name}_bcet_wcet_gap_hotspots.png")
+    fig.savefig(p9, dpi=150)
+    plt.close(fig)
+    saved.append(p9)
+
+    # 10) BCET->WCET gap, by instruction type: which instructions show up
+    # more often on the worst path than the best path. Counter subtraction
+    # (worst - best) keeps only positive deltas, i.e. only instructions
+    # that are genuinely MORE common in the worst case.
+    gap_insns = worst_insns - best_insns
+    fig, ax = plt.subplots(figsize=(10, 5.5))
+    _ranked_pareto_chart(ax, gap_insns, "Extra instruction count (worst \u2212 best)",
+                          f"{func_name}: instructions driving the BCET\u2192WCET gap (top {top_n})",
+                          top_n=top_n, unit="x")
+    fig.tight_layout()
+    p10 = os.path.join(out_dir, f"{func_name}_bcet_wcet_gap_instruction_mix.png")
+    fig.savefig(p10, dpi=150)
+    plt.close(fig)
+    saved.append(p10)
+
+    # 11) same, in cycles instead of raw counts -- weights each instruction
+    # by its per-op cost, so e.g. a handful of extra multiplies can
+    # outweigh many extra single-cycle moves.
+    gap_cycles = worst_cycles_by_insn - best_cycles_by_insn
+    fig, ax = plt.subplots(figsize=(10, 5.5))
+    _ranked_pareto_chart(ax, gap_cycles, "Extra cycles (worst \u2212 best)",
+                          f"{func_name}: cycles driving the BCET\u2192WCET gap (top {top_n})",
+                          top_n=top_n, unit=" cyc")
+    fig.tight_layout()
+    p11 = os.path.join(out_dir, f"{func_name}_bcet_wcet_gap_cycles_by_instruction.png")
+    fig.savefig(p11, dpi=150)
+    plt.close(fig)
+    saved.append(p11)
 
     print("Saved:")
     for p in saved:

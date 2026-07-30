@@ -49,6 +49,6 @@
 
   "default": 1,
 
-  "wattage": 0.03,
-  "freq": 80
+  "wattage": 0.00504,
+  "freq": 120000000
 }

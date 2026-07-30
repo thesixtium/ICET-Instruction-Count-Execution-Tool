@@ -155,6 +155,6 @@
   "vmrs": 1,
   "vmsr": 1,
   "default": 1,
-  "wattage": 0.03,
-  "freq": 80
+  "wattage": 0.024,
+  "freq": 80000000
 }
